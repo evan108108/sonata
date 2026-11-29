@@ -418,6 +418,8 @@ let memoryActions: [SonataAction] = [
 
             For type=learning, the store also checks same-project learnings from the last 7 days (NULL project is its own bucket). If up to 3 of them share at least 4 of this memory's 8 most distinctive terms, `warnings` names them by full id and `similarRecentLearnings` carries {kind, ids, hint}. The write is never blocked. If they describe the same technique, update the shared doc (e.g. TECHNIQUES.md) or supersede the older memory rather than adding another.
 
+            A lowercase 8–32 hex token labeled "task", "mem_task", "memory", "learning" or "decision" is resolved by prefix against tasks, memories, calendar events and worker events. Each one that names no row adds a `warnings` line ("id <x> named as <label> does not resolve: written before its create call returned?"). The write is never blocked. An id from another machine (e.g. Scout's tasks) also warns; say whose it is in the text. mem_patch and mem_revise run the same check on the content, l0 and l1 they are given.
+
             Memories with entity edges get a `structural` boost in mem_recall's ranking blend, so annotated memories are discoverable via graph proximity beyond lexical match.
 
             Skip annotation for ephemeral content: status updates, chat snapshots, subagent-stop-hook notes with importance < 7.
@@ -559,6 +561,11 @@ let memoryActions: [SonataAction] = [
                     similar = SimilarLearningsWarning(ids: matches.map(\.id), hint: LearningSimilarity.hint)
                 }
             }
+
+            // UNRESOLVED-ID GUARD: a "task <hex>" that names no row was
+            // usually typed before its create call returned. Advisory, like
+            // the similar-learnings check above (LabeledIdCheck.swift).
+            warnings.append(contentsOf: await LabeledIdCheck.warnings(ctx.dbPool, texts: [content, l0, l1]))
 
             // The memory row is stored either way — annotation is additive and
             // must never cost content. But a store whose annotation landed on a
@@ -832,7 +839,7 @@ let memoryActions: [SonataAction] = [
     // PATCH /api/memory
     SonataAction(
         name: "mem_patch",
-        description: "Partial update of a memory by id.",
+        description: "Partial update of a memory by id. Supplied content, l0 or l1 that names a labeled id (\"task <hex>\", \"memory <hex>\", …) which does not resolve adds a `warnings` line, as mem_store does; the update is never blocked.",
         group: "/api/memory",
         path: "/",
         method: .patch,
@@ -945,10 +952,15 @@ let memoryActions: [SonataAction] = [
                 throw ActionError.notFound("No memory with id \(id)")
             }
 
+            // Only the text this call supplied is checked: re-warning on ids an
+            // untouched body already held would be noise on every tag edit.
+            let idWarnings = await LabeledIdCheck.warnings(ctx.dbPool, texts: [newContent, suppliedL0, suppliedL1])
+            let patchWarnings = idWarnings.isEmpty ? nil : idWarnings
+
             if abstractsKept {
-                return PatchResponse(id: id, abstractsKept: true, note: Pith.abstractsKeptNote)
+                return PatchResponse(id: id, abstractsKept: true, note: Pith.abstractsKeptNote, warnings: patchWarnings)
             }
-            return PatchResponse(id: id)
+            return PatchResponse(id: id, warnings: patchWarnings)
         }
     ),
 
@@ -1115,10 +1127,15 @@ let memoryActions: [SonataAction] = [
             writeMemoryToArchive(archivedOrig)
             if let meili = ctx.search { await meili.indexArchivedMemory(archivedOrig) }
 
+            // Not l0/l1 when they were carried over from the original: only text
+            // this call wrote is checked, as in mem_patch.
+            let idWarnings = await LabeledIdCheck.warnings(ctx.dbPool, texts: [content, suppliedL0, suppliedL1])
+            let reviseWarnings = idWarnings.isEmpty ? nil : idWarnings
+
             if abstractsKept {
-                return StoreResponse(id: newId, abstractsKept: true, note: Pith.abstractsKeptNote)
+                return StoreResponse(id: newId, abstractsKept: true, note: Pith.abstractsKeptNote, warnings: reviseWarnings)
             }
-            return StoreResponse(id: newId)
+            return StoreResponse(id: newId, warnings: reviseWarnings)
         }
     ),
 
