@@ -460,7 +460,12 @@ let memoryActions: [SonataAction] = [
             let now = nowMs()
             let createdAt = ctx.params.int("createdAt").map { Int64($0) } ?? now
             let id = newUUID()
-            let tags = ctx.params.stringArray("tags") ?? []
+            // A session-transcript summary gets cli:<version> from its own
+            // transcript (the running CLI's report), so behavior can be dated
+            // against a CLI version. Every other memory passes through as-is.
+            let tags = ClaudeCLIVersion.addingCLITags(
+                to: ctx.params.stringArray("tags") ?? [],
+                projectsRoot: WorkerTranscripts.projectsRoot)
             let tagsJSON = encodeTags(tags)
             let source = ctx.params.string("source")
             let importance = ctx.params.double("importance") ?? 5.0
