@@ -1542,5 +1542,14 @@ extension DatabaseMigrator {
                   AND status IN ('assigned', 'pending')
             """)
         }
+
+        // v46: the Claude Code CLI version a worker's binary reported at spawn
+        // (`<binary> --version`, cached per path + mtime in ClaudeCLIVersion).
+        // Behavior changes ship in CLI updates with no model-id change, so a
+        // baseline needs both. Session-scoped like `model`; registration
+        // COALESCEs it so a re-register without one keeps the reading.
+        registerMigration("v46_worker_cli_version") { db in
+            do { try db.execute(sql: "ALTER TABLE workers ADD COLUMN cliVersion TEXT") } catch { /* column exists */ }
+        }
     }
 }

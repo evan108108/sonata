@@ -1340,6 +1340,8 @@ class WorkerCoordinator: NSObject, LocalProcessTerminalViewDelegate {
             let label = worker.label
             let workerSessionId = worker.sessionId
             let spawnModel = worker.model
+            let spawnEngine = worker.engine
+            let spawnBinary = WorkerManager.binary(for: spawnEngine)
             let port = Int(ProcessInfo.processInfo.environment["SONATA_PORT"] ?? "") ?? 3211
             DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
                 // Register
@@ -1355,6 +1357,12 @@ class WorkerCoordinator: NSObject, LocalProcessTerminalViewDelegate {
                 // Only an explicit --model is known here; a worker spawned
                 // without one gets its model from the sweeper's transcript read.
                 if let spawnModel { body["model"] = spawnModel }
+                // The CLI version of the exact binary this worker was exec'd
+                // from, read off the main thread and cached per path + mtime.
+                if spawnEngine == .claude,
+                   let cliVersion = ClaudeCLIVersion.version(ofBinary: spawnBinary) {
+                    body["cliVersion"] = cliVersion
+                }
                 req.httpBody = try? JSONSerialization.data(withJSONObject: body)
                 URLSession.shared.dataTask(with: req) { _, response, _ in
                     let ok = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false

@@ -290,6 +290,8 @@ private struct WorkerListItem: Encodable {
     let currentContextTokens: Int64?
     /// Model the worker is actually running on (see migration v44).
     let model: String?
+    /// Claude Code CLI version its binary reported at spawn (see migration v46).
+    let cliVersion: String?
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -310,13 +312,14 @@ private struct WorkerListItem: Encodable {
         try c.encodeIfPresent(currentInputTokens, forKey: .currentInputTokens)
         try c.encodeIfPresent(currentContextTokens, forKey: .currentContextTokens)
         try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(cliVersion, forKey: .cliVersion)
     }
 
     enum CodingKeys: String, CodingKey {
         case _id, workerId, sessionLabel, status, capabilities
         case lastHeartbeat, lastProgressAt, currentEventId, registeredAt, currentTask, assignedAt
         case currentEventTokens, currentSlug, currentCacheReadTokens, currentInputTokens
-        case currentContextTokens, model
+        case currentContextTokens, model, cliVersion
     }
 }
 
@@ -412,12 +415,14 @@ let workerActions: [SonataAction] = [
             ActionParam("capabilities", .stringArray, description: "Capabilities (comma-separated or array)"),
             ActionParam("sessionId", .string, description: "Claude session UUID for cycling/resume"),
             ActionParam("model", .string, description: "Model the worker was spawned with (--model), if any"),
+            ActionParam("cliVersion", .string, description: "Claude Code CLI version the worker's binary reported at spawn (e.g. 2.1.332), if known"),
         ],
         handler: { ctx in
             let workerId = try ctx.params.require("workerId")
             let sessionLabel = ctx.params.string("sessionLabel") ?? ""
             let sessionId = ctx.params.string("sessionId")
             let model = ctx.params.string("model").flatMap { $0.isEmpty ? nil : $0 }
+            let cliVersion = ctx.params.string("cliVersion").flatMap { $0.isEmpty ? nil : $0 }
 
             let now = nowMs()
             let capsJSON = encodeTags(ctx.params.stringArray("capabilities") ?? [])
@@ -451,21 +456,22 @@ let workerActions: [SonataAction] = [
                     // wrong state until the first heartbeat fixes it.
                     try db.execute(
                         sql: """
-                        INSERT INTO workers (id, workerId, sessionLabel, status, capabilities, lastHeartbeat, registeredAt, sessionId, model)
-                        VALUES (?, ?, ?, 'idle', ?, ?, ?, ?, ?)
+                        INSERT INTO workers (id, workerId, sessionLabel, status, capabilities, lastHeartbeat, registeredAt, sessionId, model, cliVersion)
+                        VALUES (?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(workerId) DO UPDATE SET
                             sessionLabel = excluded.sessionLabel,
                             capabilities = excluded.capabilities,
                             lastHeartbeat = excluded.lastHeartbeat,
                             sessionId = excluded.sessionId,
                             model = COALESCE(excluded.model, model),
+                            cliVersion = COALESCE(excluded.cliVersion, cliVersion),
                             status = CASE
                                 WHEN status = 'draining' THEN status
                                 WHEN currentEventId IS NOT NULL AND currentEventId != '' THEN 'busy'
                                 ELSE 'idle'
                             END
                         """,
-                        arguments: [newUUID(), workerId, sessionLabel, capsJSON, now, now, sessionId, model]
+                        arguments: [newUUID(), workerId, sessionLabel, capsJSON, now, now, sessionId, model, cliVersion]
                     )
                     try sweepStaleWorkersForActions(in: db)
                 }
@@ -767,7 +773,8 @@ let workerActions: [SonataAction] = [
                         currentCacheReadTokens: row["currentCacheReadTokens"] as? Int64,
                         currentInputTokens: row["currentInputTokens"] as? Int64,
                         currentContextTokens: row["currentContextTokens"] as? Int64,
-                        model: row["model"] as? String
+                        model: row["model"] as? String,
+                        cliVersion: row["cliVersion"] as? String
                     )
                 }
             } catch {
