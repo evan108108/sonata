@@ -77,6 +77,8 @@ For every worker with `status: "offline"` only:
 
 Log NOTED. Only escalate to ALERT if the same task zero-stalls repeatedly.
 
+**Frozen non-zero tokens on any other event (task, email, check, …)**: NOT a kill signal, for any number of cycles or minutes. There is no 75-minute threshold. That number came from the June sweep, which was retired on 7/08. With a fresh heartbeat, probe instead: `worker_list` → `currentEventId` → grep that id across `~/.claude/projects/-Users-evan--sonata-worker/*.jsonl` and read the transcript tail. Kill (re-queue first, as above) only if the tail shows the dead-session signature ("API Error: Connection closed mid-response" or a similar transport error as the last entry), or if the task's own `metadata.timeoutSeconds` has passed (HealthMonitor reaps that one by itself). Otherwise log NOTED with what the tail showed, and never write a kill time into the log. (12/04: sona-worker-2 on task b5e80d5f read "tokens frozen ~45 min, will re-queue + kill at 75 min", and it landed a tested, verified fix 4 minutes after that ALERT.)
+
 **Elapsed time alone is NOT a kill signal.** (Evan's 2026-07-08 correction — supersedes the 2026-07-01 blanket 120-min rule. See [[feedback_kill_threshold_conflict]].) Long-running work (MNLA scoring, nightly scout runs) can legitimately exceed 2 hours; elapsed time correlates poorly with actual death. So:
 - **Do NOT auto-kill a worker just because `now - assignedAt` crossed 120 min.** A busy worker that is still heartbeating and holding a live, uncancelled task is doing its job, however long it takes.
 - **An elapsed-time threshold applies only when the task explicitly declares one** (e.g. a task that sets its own timeout). Enforce that per-task limit; otherwise there is no default elapsed cap.
