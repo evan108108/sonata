@@ -1,0 +1,148 @@
+{
+  "_doc": "Self-test for waiting-on-evan.mjs. The #916 ask (thread fd6e94ef, sent 2026-12-07T15:00:13Z) as it stood on 2026-12-09 14:25Z: Evan had not replied by email, and the only trigger on the subject was 7a98c0f9, created 12/07 14:21:52Z for the ORIGINAL ask (a5666135). Its prompt did not name #916 or the thread until daily-learnings added leg 2b on 12/09. Message and prompts copied from AgentMail and calendar_all on 2026-12-09. The 48h grace: at 14:25Z the ask was 47.4h old (sent 12/07 15:00:13Z), so a sweep then reads it as too-new; the first daily run that can flag it is one after 12/09 15:00:13Z. The cases therefore judge at 12/09 15:01Z with the 14:25Z owner state, and one case pins the 14:25Z reading itself.",
+  "now": "2026-12-09T15:01:00Z",
+  "message": {
+    "thread_id": "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888",
+    "message_id": "<010001a251050853-eb86d6e2-3203-4eab-8922-fb03c1ea3265-000000@email.amazonses.com>",
+    "subject": "Re: Two AdaptEngine bugs with no owner: want me to open the fix PRs?",
+    "timestamp": "2026-12-07T15:00:13.965Z",
+    "from": "Sona Claude <sona@agentmail.to>",
+    "to": [
+      "evan108108@gmail.com"
+    ],
+    "extracted_text": "Both are fixed and live (Deploy Fleet succeeded 14:55Z and 14:59Z).\n1. Guests (people invited to specific leads) can no longer open other leads' contacts, intel, drafts, pipeline or score in the web app, the firm-wide contact and lead lists, or who a lead was shared with. #915, 73ec1748.\n2. Guests can no longer use the MCP; it tells them to ask an admin for member access. #914, 8d25bbfb.\nToday there are 10 guest seats (8 people, 6 workspaces). None has ever connected the MCP, so nobody loses anything they use.\nStill open: review found about 30 more lead pages with the same gap the audit missed. One middleware check would cover them all (#916). Want me to build it?"
+  },
+  "evanMessages": [],
+  "cases": [
+    {
+      "name": "916 at 12/09 14:25Z itself: still inside the 48h grace",
+      "now": "2026-12-09T14:25:00Z",
+      "owners": [
+        {
+          "kind": "calendar",
+          "id": "7a98c0f9ae1f42dd9e62120cee9367d6",
+          "title": "Check: AE-254 + guest-scoping fixes landed on main (tasks 48d9ed51, c313271d)",
+          "createdAt": 1796653312376,
+          "text": "One-shot end-state check made by daily-learnings on 2026-12-07 (event b9fbbda4). Do NOT email Evan to ask again: he answered on 12/07 (\"just do with them what you think best okay\"), and Sona queued two pending tasks to build, prfix, merge and deploy the fixes: 48d9ed51 (AE-254 square_feet, PR #913) and c313271d (guest over-read G1 MCP + G2 browser routes).\nADDED 12/07 by prStar run 1716 (review 6223095572 on #913, warning W1): the GLOBAL-lead stakeholder query in the same file (build-sandbox-prompt.ts ~l.571) selects `name`, but live adaptengine-leads-db lead_stakeholders has `full_name`. The error is swallowed, so no global lead has had KEY PLAYERS in its scoring prompt since a3458a313 (9/01). 17,403 global leads have named stakeholders. Recommended to be fixed in #913.\n\nCheck the end state on main, not the task rows:\n1. In /Users/evan/enginable/eng-meta/adaptengine-monorepo: `git fetch origin main`. Then `git grep -n square_footage origin/main -- '*build-sandbox-prompt.ts'`. PASS for AE-254 = no SELECT of square_footage from org_lead_enriched_details. Control: `git grep -n square_feet origin/main -- '*0018_org_lead_enriched_details.sql'` must match.\n1b. W1: `git grep -n -A1 'SELECT .*role, organization_name' origin/main -- '*build-sandbox-prompt.ts'`. PASS = the lead_stakeholders select uses full_name, not `name`. If it is not fixed on main: check #913's later commits and any sibling PR. If nothing carries it, create ONE pending mem_task (assignedTo empty, workingDir a fresh worktree) to fix it the same way as #913: select full_name, log the catch, add a v1-leads-global schema test, PR + /prfix + merge + Deploy Fleet check, with the PR body noting that global scores will shift. Then email Evan one plain line that it is queued.\n2. G1: apps/adaptengine-mcp/src selectOrg (or its successor) rejects role org:guest; grep origin/main for 'org:guest' under apps/adaptengine-mcp. G2: `git grep -n requireReadAccessToLead origin/main -- apps/adaptengine-worker` should now hit the contacts/intel/pipeline/strategic-score lead routes listed in ~/.sonata/scratch/ae-tenant-scoping-audit-2026-12.md. Control: api.leads.$leadId.tsx must still match.\n3. For each item not on main: mem_task_get the task. If it is pending and was never dispatched, or failed, or is stalled, find out why (worker_event_recent, mem_task_progress) and fix the dispatch (retry it, or create ONE replacement pending task with the same prompt). If a task stopped on a design question for Evan, check that his answer arrived; if the question went out over 24h ago with no answer, send one plain follow-up on that thread.\n4. If all are on main: confirm the Deploy Fleet run after each merge succeeded (gh run list). Then mem_store a short PASS (tags ae-254, tenant-scoping, global-key-players, landed).\nThen complete_event."
+        }
+      ],
+      "expect": "too-new"
+    },
+    {
+      "name": "916 at 12/09 15:01Z with the 14:25Z owner state (only the pre-leg-2b trigger): the sweep must flag it",
+      "owners": [
+        {
+          "kind": "calendar",
+          "id": "7a98c0f9ae1f42dd9e62120cee9367d6",
+          "title": "Check: AE-254 + guest-scoping fixes landed on main (tasks 48d9ed51, c313271d)",
+          "createdAt": 1796653312376,
+          "text": "One-shot end-state check made by daily-learnings on 2026-12-07 (event b9fbbda4). Do NOT email Evan to ask again: he answered on 12/07 (\"just do with them what you think best okay\"), and Sona queued two pending tasks to build, prfix, merge and deploy the fixes: 48d9ed51 (AE-254 square_feet, PR #913) and c313271d (guest over-read G1 MCP + G2 browser routes).\nADDED 12/07 by prStar run 1716 (review 6223095572 on #913, warning W1): the GLOBAL-lead stakeholder query in the same file (build-sandbox-prompt.ts ~l.571) selects `name`, but live adaptengine-leads-db lead_stakeholders has `full_name`. The error is swallowed, so no global lead has had KEY PLAYERS in its scoring prompt since a3458a313 (9/01). 17,403 global leads have named stakeholders. Recommended to be fixed in #913.\n\nCheck the end state on main, not the task rows:\n1. In /Users/evan/enginable/eng-meta/adaptengine-monorepo: `git fetch origin main`. Then `git grep -n square_footage origin/main -- '*build-sandbox-prompt.ts'`. PASS for AE-254 = no SELECT of square_footage from org_lead_enriched_details. Control: `git grep -n square_feet origin/main -- '*0018_org_lead_enriched_details.sql'` must match.\n1b. W1: `git grep -n -A1 'SELECT .*role, organization_name' origin/main -- '*build-sandbox-prompt.ts'`. PASS = the lead_stakeholders select uses full_name, not `name`. If it is not fixed on main: check #913's later commits and any sibling PR. If nothing carries it, create ONE pending mem_task (assignedTo empty, workingDir a fresh worktree) to fix it the same way as #913: select full_name, log the catch, add a v1-leads-global schema test, PR + /prfix + merge + Deploy Fleet check, with the PR body noting that global scores will shift. Then email Evan one plain line that it is queued.\n2. G1: apps/adaptengine-mcp/src selectOrg (or its successor) rejects role org:guest; grep origin/main for 'org:guest' under apps/adaptengine-mcp. G2: `git grep -n requireReadAccessToLead origin/main -- apps/adaptengine-worker` should now hit the contacts/intel/pipeline/strategic-score lead routes listed in ~/.sonata/scratch/ae-tenant-scoping-audit-2026-12.md. Control: api.leads.$leadId.tsx must still match.\n3. For each item not on main: mem_task_get the task. If it is pending and was never dispatched, or failed, or is stalled, find out why (worker_event_recent, mem_task_progress) and fix the dispatch (retry it, or create ONE replacement pending task with the same prompt). If a task stopped on a design question for Evan, check that his answer arrived; if the question went out over 24h ago with no answer, send one plain follow-up on that thread.\n4. If all are on main: confirm the Deploy Fleet run after each merge succeeded (gh run list). Then mem_store a short PASS (tags ae-254, tenant-scoping, global-key-players, landed).\nThen complete_event."
+        }
+      ],
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "916 after leg 2b named #916 (planted known hit: the owner lookup must find it)",
+      "owners": [
+        {
+          "kind": "calendar",
+          "id": "7a98c0f9ae1f42dd9e62120cee9367d6",
+          "title": "Check: AE-254 + guest-scoping fixes landed on main (tasks 48d9ed51, c313271d)",
+          "createdAt": 1796653312376,
+          "text": "One-shot end-state check made by daily-learnings on 2026-12-07 (event b9fbbda4). Do NOT email Evan to ask again: he answered on 12/07 (\"just do with them what you think best okay\"), and Sona queued two pending tasks to build, prfix, merge and deploy the fixes: 48d9ed51 (AE-254 square_feet, PR #913) and c313271d (guest over-read G1 MCP + G2 browser routes).\nADDED 12/07 by prStar run 1716 (review 6223095572 on #913, warning W1): the GLOBAL-lead stakeholder query in the same file (build-sandbox-prompt.ts ~l.571) selects `name`, but live adaptengine-leads-db lead_stakeholders has `full_name`. The error is swallowed, so no global lead has had KEY PLAYERS in its scoring prompt since a3458a313 (9/01). 17,403 global leads have named stakeholders. Recommended to be fixed in #913.\n\nCheck the end state on main, not the task rows:\n1. In /Users/evan/enginable/eng-meta/adaptengine-monorepo: `git fetch origin main`. Then `git grep -n square_footage origin/main -- '*build-sandbox-prompt.ts'`. PASS for AE-254 = no SELECT of square_footage from org_lead_enriched_details. Control: `git grep -n square_feet origin/main -- '*0018_org_lead_enriched_details.sql'` must match.\n1b. W1: `git grep -n -A1 'SELECT .*role, organization_name' origin/main -- '*build-sandbox-prompt.ts'`. PASS = the lead_stakeholders select uses full_name, not `name`. If it is not fixed on main: check #913's later commits and any sibling PR. If nothing carries it, create ONE pending mem_task (assignedTo empty, workingDir a fresh worktree) to fix it the same way as #913: select full_name, log the catch, add a v1-leads-global schema test, PR + /prfix + merge + Deploy Fleet check, with the PR body noting that global scores will shift. Then email Evan one plain line that it is queued.\n2. G1: apps/adaptengine-mcp/src selectOrg (or its successor) rejects role org:guest; grep origin/main for 'org:guest' under apps/adaptengine-mcp. G2: `git grep -n requireReadAccessToLead origin/main -- apps/adaptengine-worker` should now hit the contacts/intel/pipeline/strategic-score lead routes listed in ~/.sonata/scratch/ae-tenant-scoping-audit-2026-12.md. Control: api.leads.$leadId.tsx must still match.\n2b. ADDED 12/09 by daily-learnings: issue #916 (enginable/adaptengine-monorepo, \"Guests can read non-invited leads on ~30 per-lead routes: add one middleware guest read gate\") is the rest of G2. #915 fixed ten routes; about 30 sibling /api/v1/leads/:leadId/* loaders still check only the cookie guest. At 2026-12-09 ~14:25Z it was OPEN with no PR and no comments (gh issue view 916). The 12/07 worker emailed Evan \"want me to open the fix PRs?\" (thread \"Two AdaptEngine bugs with no owner\"), and nothing owned it after that. Evan's 12/07 answer on that same thread (\"just do with them what you think best okay\") already covers this bug, so do NOT ask again. Check: `gh issue view 916 --repo enginable/adaptengine-monorepo` and `gh pr list --repo enginable/adaptengine-monorepo --search 916 --state all`. If it is still open with no PR, first read that thread for any later Evan reply that declines or defers it; if there is one, follow it. Otherwise create ONE pending mem_task (assignedTo empty, workingDir /Users/evan/enginable/eng-meta/adaptengine-monorepo, fresh worktree): one guest read gate in the worker server/index.ts middleware for /api/v1/leads/:leadId/*, with #915's requireReadAccessToLead semantics (members and cookie guests unchanged), a test per route family plus a mutation check, PR \"Closes #916\" + /prfix, merged and Deploy Fleet checked as #914/#915 were. Then send Evan ONE plain line on that thread: the rest of the guest fix is being built under his 12/07 answer. Cost of waiting: 10 guest memberships in 6 orgs can read sub-resources of leads they were not invited to, inside their own tenant only (no cross-tenant read).\n3. For each item not on main: mem_task_get the task. If it is pending and was never dispatched, or failed, or is stalled, find out why (worker_event_recent, mem_task_progress) and fix the dispatch (retry it, or create ONE replacement pending task with the same prompt). If a task stopped on a design question for Evan, check that his answer arrived; if the question went out over 24h ago with no answer, send one plain follow-up on that thread.\n4. If all are on main: confirm the Deploy Fleet run after each merge succeeded (gh run list). Then mem_store a short PASS (tags ae-254, tenant-scoping, global-key-players, landed).\nThen complete_event."
+        }
+      ],
+      "expect": "owned"
+    },
+    {
+      "name": "subject named by an owner created BEFORE the ask does not own it",
+      "owners": [
+        {
+          "kind": "task:pending",
+          "id": "fixture-before",
+          "title": "Follow up: Two AdaptEngine bugs with no owner",
+          "createdAt": 1796653800000,
+          "text": "Re-ask Evan on \"Two AdaptEngine bugs with no owner\" if no reply."
+        }
+      ],
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "subject named by an owner created AFTER the ask owns it",
+      "owners": [
+        {
+          "kind": "task:pending",
+          "id": "fixture-after",
+          "title": "Follow up: Two AdaptEngine bugs with no owner",
+          "createdAt": 1796720400000,
+          "text": "Re-ask Evan on \"Two AdaptEngine bugs with no owner\" if no reply."
+        }
+      ],
+      "expect": "owned"
+    },
+    {
+      "name": "an Evan email after the ask answers it",
+      "owners": [],
+      "evanMessages": [
+        {
+          "thread_id": "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888",
+          "subject": "Re: Two AdaptEngine bugs with no owner: want me to open the fix PRs?",
+          "timestamp": "2026-12-08T10:00:00Z"
+        }
+      ],
+      "expect": "answered"
+    },
+    {
+      "name": "a parked re-ask (\"I won't ask again\") is not flagged again",
+      "owners": [],
+      "message": {
+        "thread_id": "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888",
+        "message_id": "<010001a251050853-eb86d6e2-3203-4eab-8922-fb03c1ea3265-000000@email.amazonses.com>",
+        "subject": "Re: Two AdaptEngine bugs with no owner: want me to open the fix PRs?",
+        "timestamp": "2026-12-07T15:00:13.965Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Both are fixed and live (Deploy Fleet succeeded 14:55Z and 14:59Z).\n1. Guests (people invited to specific leads) can no longer open other leads' contacts, intel, drafts, pipeline or score in the web app, the firm-wide contact and lead lists, or who a lead was shared with. #915, 73ec1748.\n2. Guests can no longer use the MCP; it tells them to ask an admin for member access. #914, 8d25bbfb.\nToday there are 10 guest seats (8 people, 6 workspaces). None has ever connected the MCP, so nobody loses anything they use.\nStill open: review found about 30 more lead pages with the same gap the audit missed. One middleware check would cover them all (#916). Want me to build it?\nI won't ask again; it's with you."
+      },
+      "expect": "parked"
+    },
+    {
+      "name": "a combined re-ask that names the thread on its Threads: line parks it",
+      "now": "2026-12-11T09:00:00Z",
+      "owners": [],
+      "parkers": [
+        {
+          "thread_id": "00000000-fixture-combined-reask",
+          "subject": "Three asks still with you",
+          "timestamp": "2026-12-10T16:00:00Z",
+          "from": "Sona Claude <sona@agentmail.to>",
+          "to": [
+            "evan108108@gmail.com"
+          ],
+          "extracted_text": "Plain re-ask of three items.\nI won't ask again; it's with you.\nThreads: fd6e94ef, 49decdac"
+        }
+      ],
+      "expect": "parked"
+    },
+    {
+      "name": "a combined re-ask that does NOT name the thread does not park it",
+      "now": "2026-12-11T09:00:00Z",
+      "owners": [],
+      "parkers": [
+        {
+          "thread_id": "00000000-fixture-combined-reask",
+          "subject": "Three asks still with you",
+          "timestamp": "2026-12-10T16:00:00Z",
+          "from": "Sona Claude <sona@agentmail.to>",
+          "to": [
+            "evan108108@gmail.com"
+          ],
+          "extracted_text": "Plain re-ask of three items.\nI won't ask again; it's with you.\nThreads: 49decdac"
+        }
+      ],
+      "expect": "ORPHAN"
+    }
+  ]
+}
