@@ -143,6 +143,28 @@
         }
       ],
       "expect": "ORPHAN"
+    },
+    {
+      "name": "an ask dismissed as resolved after it was sent is not flagged",
+      "owners": [],
+      "dismissed": {
+        "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888": {
+          "why": "fixture: settled by events",
+          "at": "2026-12-09T14:50:00Z"
+        }
+      },
+      "expect": "resolved"
+    },
+    {
+      "name": "a dismissal older than the ask does not hide it (re-arms on a new ask)",
+      "owners": [],
+      "dismissed": {
+        "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888": {
+          "why": "fixture: settled before this ask",
+          "at": "2026-12-07T10:00:00Z"
+        }
+      },
+      "expect": "ORPHAN"
     }
   ]
 }

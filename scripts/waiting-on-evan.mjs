@@ -28,6 +28,10 @@
  *                  message says it and names this thread's first 8 id chars
  *                  (a combined re-ask lists them on a "Threads:" line).
  *                  A parked ask is never raised again.
+ *        resolved  dismissed with --dismiss after events settled it (merged,
+ *                  shipped, done) without an Evan reply. Keyed by thread id
+ *                  and re-armed by any Sona→Evan message sent after the
+ *                  dismissal, so a new ask on that thread is judged again.
  *        no-ask    no "?" line and none of "want me to / should I / OK to /
  *                  may I / your call" (quoted text and URLs ignored)
  *        owned     a pending/active mem_task or an upcoming enabled calendar
@@ -68,6 +72,9 @@
  *   node waiting-on-evan.mjs --act        report + file the task (scheduler)
  *   node waiting-on-evan.mjs --self-test  fixtures only, no network
  *   WAITING_ON_EVAN_DRY_RUN=1 ... --act   print the task instead of filing it
+ *   node waiting-on-evan.mjs --dismiss <threadId> --why '...'
+ *                                         mark an ask resolved by events (the
+ *                                         only write; a local JSON ledger)
  *
  * Reads the AgentMail key from $AGENTMAIL_API_KEY or /Users/evan/memory/.env,
  * and tasks/calendar from Sonata's HTTP API (the same rows the mem_task_list
@@ -77,6 +84,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 const INBOX = "sona@agentmail.to";
@@ -84,6 +92,7 @@ const EVAN = "evan108108@gmail.com";
 const AGENTMAIL_API = "https://api.agentmail.to/v0";
 const SONATA_API = process.env.SONATA_API || "http://localhost:3211";
 const ENV_PATH = "/Users/evan/memory/.env";
+const DISMISS_PATH = process.env.WAITING_ON_EVAN_DISMISSED || path.join(os.homedir(), ".sonata", "state", "waiting-on-evan-dismissed.json");
 const FIXTURES_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "waiting-on-evan-fixtures.json");
 
 const WINDOW_DAYS = 14;
@@ -204,7 +213,7 @@ function matchOwner(owners, ask) {
  * Judge one Sona→Evan message. evanMsgs: every Evan message that could answer
  * it ({thread_id, subject, timestamp}). owners: [{kind,id,title,createdAt,text}].
  */
-function judge(msg, evanMsgs, owners, now, parkers = []) {
+function judge(msg, evanMsgs, owners, now, parkers = [], dismissed = {}) {
   const body = bodyOf(msg);
   const asks = askSentences(body);
   const ask = { thread_id: msg.thread_id, subject: msg.subject, timestamp: msg.timestamp, refs: askRefs(body) };
@@ -220,6 +229,8 @@ function judge(msg, evanMsgs, owners, now, parkers = []) {
   const prefix = msg.thread_id.slice(0, THREAD_PREFIX_LEN).toLowerCase();
   const parker = parkers.find((p) => ts(p) > sentAt && PARKED_RE.test(bodyOf(p)) && bodyOf(p).toLowerCase().includes(prefix));
   if (parker) return { ...base, status: "parked", detail: `parked by the combined re-ask of ${parker.timestamp} (thread ${parker.thread_id.slice(0, THREAD_PREFIX_LEN)})` };
+  const d = dismissed[msg.thread_id];
+  if (d && Date.parse(d.at) > sentAt) return { ...base, status: "resolved", detail: `dismissed ${d.at}: ${d.why}` };
   if (asks.length === 0) return { ...base, status: "no-ask", detail: "no question or ask phrase" };
   const hit = matchOwner(owners, ask);
   if (hit) return { ...base, status: "owned", detail: `${hit.owner.kind} ${hit.owner.id.slice(0, THREAD_PREFIX_LEN)} "${String(hit.owner.title ?? "").slice(0, 70)}" via ${hit.via}` };
@@ -229,7 +240,7 @@ function judge(msg, evanMsgs, owners, now, parkers = []) {
 function selfTest() {
   const fx = JSON.parse(fs.readFileSync(FIXTURES_PATH, "utf8"));
   const results = fx.cases.map((c) => {
-    const got = judge(c.message ?? fx.message, c.evanMessages ?? fx.evanMessages, c.owners, Date.parse(c.now ?? fx.now), c.parkers ?? []);
+    const got = judge(c.message ?? fx.message, c.evanMessages ?? fx.evanMessages, c.owners, Date.parse(c.now ?? fx.now), c.parkers ?? [], c.dismissed ?? {});
     return { name: c.name, expect: c.expect, got: got.status, ok: got.status === c.expect, detail: got.detail };
   });
   return { results, ok: results.every((r) => r.ok), askLine: askSentences(bodyOf(fx.message)).at(-1) ?? "" };
@@ -272,6 +283,30 @@ function agentmail(key) {
   };
 }
 
+function loadDismissed() {
+  try { return JSON.parse(fs.readFileSync(DISMISS_PATH, "utf8")); } catch (e) {
+    if (e.code === "ENOENT") return {};
+    throw new Error(`dismiss ledger ${DISMISS_PATH} unreadable: ${e.message}`);
+  }
+}
+
+function dismiss(argv) {
+  const i = argv.indexOf("--dismiss");
+  const threadId = argv[i + 1];
+  const why = argv[argv.indexOf("--why") + 1];
+  if (!threadId || threadId.startsWith("--") || !argv.includes("--why") || !why) {
+    console.error("usage: --dismiss <full threadId> --why '...'");
+    process.exit(2);
+  }
+  if (!/^[0-9a-f-]{36}$/i.test(threadId)) { console.error(`not a full thread id: ${threadId}`); process.exit(2); }
+  const ledger = loadDismissed();
+  ledger[threadId] = { why, at: new Date().toISOString() };
+  fs.mkdirSync(path.dirname(DISMISS_PATH), { recursive: true });
+  fs.writeFileSync(DISMISS_PATH, JSON.stringify(ledger, null, 2) + "\n");
+  console.log(`dismissed ${threadId}: ${why}`);
+  process.exit(0);
+}
+
 async function loadOwners() {
   const owners = [];
   for (const status of OWNER_STATUSES) {
@@ -307,6 +342,7 @@ ${list}
 
 For each one:
 1. Re-read the whole thread (agentmail get_thread on ${INBOX}) AND the earlier exchange on the same subject. Evan often answers in a session, not by email: also run mem_corpus_search index=sessions and mem_recall on the subject. Look for an earlier approval that already covers what the ask asks. That was the #916 failure: Evan's 12/07 "just do with them what you think best" already covered the remainder.
+   If events have already settled it with no reply needed (the PR merged, the commit shipped, the work is done), record that with /opt/homebrew/bin/node /Users/evan/memory/Sonata/scripts/waiting-on-evan.mjs --dismiss <full thread id> --why '<what settled it, with the sha/PR/memory id>' and go to the next thread. Send Evan nothing about it.
    Also check calendar_upcoming and mem_task_search for a trigger or task on the same topic that names it differently (the sweep matches only thread id, #refs and subject). If one already holds the ask, calendar_update/mem_task_patch it to add the thread id to its prompt, so the sweep sees it as owned, and go to the next thread.
 2. If an approval covers it: proceed under it (do the work, or file ONE pending task that does, quoting the approval and its date). Tell Evan in ONE plain line on that thread that it is going ahead under his earlier answer.
 3. If none covers it: calendar_create ONE one-shot trigger (no recurrence) at the hold end above. Its prompt must name the thread id(s) and say: re-read the thread; if Evan has replied, follow the reply; otherwise send ONE plain re-ask (open with what changes for him, in plain words; send it as a fresh "Re:" email_send with the same subject, because the self-reply hook blocks email_reply on our own message). The re-ask must end with the sentence "${PARKED_PHRASE}; it's with you." (the sweep reads that as parked and never raises the thread again). Then mem_store a "parked with Evan" note and stop, with no further asks or triggers. If several hold ends have already passed, use ONE trigger that sends ONE combined re-ask listing them, not one email each; that email must end with a line "Threads: " plus the first 8 characters of each thread id, comma-separated, after the sentence above, so the sweep can see each one is parked.
@@ -333,6 +369,7 @@ function printSelfTest(st, verbose = SELF_TEST_ONLY) {
 }
 
 async function main() {
+  if (args.has("--dismiss")) dismiss(process.argv.slice(2));
   const broken = [];
   let st;
   try { st = selfTest(); } catch (e) { st = { ok: false, results: [] }; broken.push(`self-test could not run: ${e.message}`); }
@@ -373,7 +410,8 @@ async function main() {
     }
     // A combined re-ask is the newest message of its own subject, so it is in fulls.
     const parkers = fulls.filter((m) => PARKED_RE.test(bodyOf(m)));
-    judged = fulls.map((m) => judge(m, fromEvan, owners, now, parkers));
+    const dismissed = loadDismissed();
+    judged = fulls.map((m) => judge(m, fromEvan, owners, now, parkers, dismissed));
 
     const ct = await am.thread(CONTROL_THREAD);
     const ctEvan = (ct.messages ?? []).filter((m) => isFrom(m, EVAN));
@@ -385,7 +423,7 @@ async function main() {
     broken.push(e.message);
   }
 
-  const order = { ORPHAN: 0, owned: 1, "too-new": 2, parked: 3, answered: 4, "no-ask": 5 };
+  const order = { ORPHAN: 0, owned: 1, "too-new": 2, parked: 3, resolved: 4, answered: 5, "no-ask": 6 };
   judged.sort((a, b) => order[a.status] - order[b.status] || ts(b.msg) - ts(a.msg));
   console.log("AUDIT (newest Sona message per subject):");
   for (const j of judged) {
