@@ -323,8 +323,10 @@ For each one:
 
 // ---------- main ----------
 
-function printSelfTest(st) {
-  for (const r of st.results) console.log(`  ${r.ok ? "ok  " : "FAIL"} ${r.name}: expected ${r.expect}, got ${r.got} (${r.detail})`);
+// Cases are listed in full under --self-test; a normal run lists only failures,
+// so the scheduler's 1500-byte tail keeps the orphans and the act line.
+function printSelfTest(st, verbose = SELF_TEST_ONLY) {
+  for (const r of st.results.filter((x) => verbose || !x.ok)) console.log(`  ${r.ok ? "ok  " : "FAIL"} ${r.name}: expected ${r.expect}, got ${r.got} (${r.detail})`);
   console.log(st.ok
     ? `SELF-TEST OK ${st.results.length}/${st.results.length}: the #916 ask ("${st.askLine}") with the 12/09 14:25Z owners is ORPHAN once past 48h, and owned once leg 2b names #916`
     : `SELF-TEST FAILED ${st.results.filter((r) => r.ok).length}/${st.results.length}`);
