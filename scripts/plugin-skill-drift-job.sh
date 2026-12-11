@@ -156,7 +156,10 @@ Steps:
 1. Re-run /Users/evan/memory/Sonata/scripts/served-checkout-check.sh. It may have cleared since this task was filed (a restart or a pull). If it exits 0, complete this task saying so.
 2. ARMED-BRANCH or DIRTY: do NOT restart the service. Find who owns the branch or the edits (worker_list, the branch's commits, unowned-branch-check). Never discard commits or edits. If the branch's commits are all on main or pushed and the tree is clean, return the checkout to main: git -C <checkout> checkout main && git -C <checkout> merge --ff-only origin/main. Otherwise ask the owner to move that work to a worktree (e.g. /Users/evan/enginable/prstar-wt-*).
 3. BEHIND-ORIGIN on a clean main checkout: git -C <checkout> merge --ff-only origin/main. It then reads PENDING-RESTART.
-4. PENDING-RESTART: the merged code is not live. For prstar, call prstar_active first and restart only when no run is in flight. For any other service, report it instead of restarting.
+4. PENDING-RESTART: the merged code is not live. For any service other than prstar, report it instead of restarting. For prstar, run these checks right before the restart, in this order, and restart only if all three pass:
+   a. Peer check: run worker_list. If another worker's currentTask starts with \"$SERVED_PREFIX\" or concerns the same service, that worker owns the restart. DM it with dm_send, do NOT restart, and complete this task naming that worker and its event id. (12/10: two workers restarted prStar 8s apart on one task, memories 72e9aac0 and cf5feffe; 8/16 had the same double restart.)
+   b. Self check: worker_list must still show your own workerId (your sessionKey from sonata_whoami) with currentEventId equal to this event's id. If you are missing or hold a different event, the supervisor re-queued this task and another worker has it. Stop without restarting and complete saying so. (12/10: the supervisor's zombie re-queue cancelled event 3ea26420 at 18:35:03Z and dispatched 761a5f75 at 18:35:22Z, but the first session kept running and deployed anyway.)
+   c. Call prstar_active and restart only when no run is in flight.
 5. Re-run the check and paste its output. It must exit 0, or say which flag remains and who owns it."
 
     file_task "$title" "$prompt" served-checkout,automated
