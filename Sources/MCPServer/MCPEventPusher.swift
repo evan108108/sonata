@@ -5,7 +5,16 @@ import Logging
 actor MCPEventPusher {
     private let dbPool: DatabasePool
     private let logger: Logger
-    private var knownWorkerEventIds: Set<String> = []
+    /// Event id → the session it was last pushed to (or handed to, for an
+    /// in-process sidecar). Keyed on the ASSIGNEE, not just the id: when
+    /// predecessor-cleanup, drain, cycle or unregister re-pends an event and
+    /// `assignPendingToIdleWorkers` hands it to another worker, the new
+    /// assignee must get its own push. A set of ids alone said "already
+    /// pushed" and the new assignee never heard of the event, while the
+    /// delivery record kept naming the old session (event bb71d66b,
+    /// 2026-12-11: pushed to worker-7709965265, re-assigned 4.8s later to
+    /// worker-5570324408, which never got a frame).
+    private var pushedWorkerEvents: [String: String] = [:]
     private var knownSupervisorEventIds: Set<String> = []
     private var task: Task<Void, Never>?
     private let pollInterval: TimeInterval = 1.0
@@ -350,8 +359,8 @@ actor MCPEventPusher {
             return
         }
 
-        for evt in rows where !knownWorkerEventIds.contains(evt.id) {
-            knownWorkerEventIds.insert(evt.id)
+        for evt in rows where pushedWorkerEvents[evt.id] != evt.assignedTo {
+            pushedWorkerEvents[evt.id] = evt.assignedTo
 
             // In-process sidecar events don't push over SSE — dispatch to
             // the registered Swift handler directly, then auto-complete on
@@ -399,7 +408,7 @@ actor MCPEventPusher {
             } ?? message
             let delivered = await pushChannel(evt.assignedTo, framed.content, framed.meta)
             if !delivered {
-                knownWorkerEventIds.remove(evt.id)
+                pushedWorkerEvents.removeValue(forKey: evt.id)
                 continue
             }
             do {
@@ -455,8 +464,8 @@ actor MCPEventPusher {
         guard let handler = SidecarInProcessRegistry.shared.handler(forName: name) else {
             // Sidecar was unregistered between enqueue and delivery. Leave
             // assigned; the next tick with a re-registered handler will pick
-            // it up. Take it out of `knownWorkerEventIds` so we retry.
-            knownWorkerEventIds.remove(evt.id)
+            // it up. Take it out of `pushedWorkerEvents` so we retry.
+            pushedWorkerEvents.removeValue(forKey: evt.id)
             return
         }
 

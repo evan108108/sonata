@@ -19,7 +19,7 @@ import Logging
 ///      SIGKILL branch is skipped. Meanwhile the CURRENT claude keeps
 ///      running, still holding its MCP SSE stream and burning tokens.
 ///
-/// Detection uses `pgrep -a -f mcp-cfg/worker-*.json` — the mcp-config path
+/// Detection uses `pgrep -l -f mcp-cfg/worker-*.json` — the mcp-config path
 /// is unique per workerId and invariant across auto-restarts, so it always
 /// finds the current pid regardless of Sonata's in-memory state. The
 /// `minAgeSeconds` guard avoids racing freshly-spawned workers that haven't
@@ -49,39 +49,67 @@ enum GhostWorkerReaper {
         let stat: Character
     }
 
+    /// pgrep arguments. macOS pgrep prints the full argv only with `-l` AND
+    /// `-f`. Before 2026-12-11 this used `-a -f`: Linux's "print argv", but
+    /// on macOS `-a` means "include ancestors", so pgrep printed bare pids,
+    /// every line failed the pid+argv parse, and every caller saw "no live
+    /// worker process" from 39d892c (07-08) on. The reaper never reaped and
+    /// the pool displaced live workers (386 "[pool] displaced offline worker"
+    /// lines, 0 "[pool] kept"); a displaced session kept its SSE stream and
+    /// took event bb71d66b while the pool counted it gone.
+    static let pgrepArgs = ["-l", "-f", "mcp-cfg/worker-.*\\.json"]
+
+    /// One worker process line from `pgrep -l -f`.
+    struct ListedProcess: Equatable, Sendable {
+        let pid: pid_t
+        let workerId: String
+    }
+
+    /// Parse `pgrep -l -f` output. Returns nil when the output can't be
+    /// read as "pid argv" lines: an unknown, never "no live workers". A line
+    /// whose argv has no `mcp-cfg/worker-<digits>` fragment is skipped.
+    static func parseWorkerProcessList(_ output: String) -> [ListedProcess]? {
+        var result: [ListedProcess] = []
+        for line in output.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2, let pid = pid_t(parts[0]) else { return nil }
+            let cmd = parts[1]
+            guard let match = cmd.range(of: #"mcp-cfg/worker-\d+"#, options: .regularExpression) else { continue }
+            let workerId = String(cmd[match].dropFirst("mcp-cfg/".count))
+            result.append(ListedProcess(pid: pid, workerId: workerId))
+        }
+        return result
+    }
+
     /// Enumerate every claude worker process on the host (both registered
-    /// and unregistered — the caller cross-references against the DB).
-    /// Zombies (`ps stat` contains `Z`) are excluded — a defunct process
-    /// can't be killed, and repeated SIGTERM attempts against it would
-    /// pollute the log. Zombie accumulation is a separate concern (Sonata's
-    /// child-process lifecycle isn't waitpid'ing on termination — TODO).
+    /// and unregistered; the caller cross-references against the DB).
+    /// Zombies are excluded.
     ///
-    /// `async` because every `ps`/`pgrep` below runs off the cooperative pool —
-    /// this sweep fires once a minute from HealthMonitor and spawns `1 + 2N`
-    /// subprocesses per pass, so blocking a cooperative thread here was a
-    /// standing contributor to the pool exhaustion behind SCT-4.
-    static func enumerateWorkerProcesses() async -> [DetectedProcess] {
-        // `-a` prints pid + full argv; `-f` matches against argv, not just
-        // the executable name. Regex catches any mcp-cfg path fragment.
-        guard let output = await shell(
-            exec: "/usr/bin/pgrep",
-            args: ["-a", "-f", "mcp-cfg/worker-.*\\.json"]
-        ) else { return [] }
+    /// Returns nil when liveness is UNKNOWN: pgrep could not run, exited
+    /// with an error (status >= 2), or printed lines that don't parse. Every
+    /// caller uses this set to decide that a process is dead (kill it, delete
+    /// its row, displace its slot), so an unknown must stop that decision,
+    /// not read as "nothing is alive". Status 1 is pgrep's "no match": a real
+    /// empty list.
+    ///
+    /// Zombie accumulation is a separate concern (Sonata's child-process
+    /// lifecycle isn't waitpid'ing on termination — TODO). `async` because
+    /// every `ps`/`pgrep` here runs off the cooperative pool (SCT-4).
+    static func enumerateWorkerProcesses() async -> [DetectedProcess]? {
+        guard let outcome = await OffPoolProcess.run("/usr/bin/pgrep", pgrepArgs) else { return nil }
+        if outcome.status == 1 { return [] }
+        guard outcome.status == 0,
+              let listed = parseWorkerProcessList(outcome.text) else { return nil }
 
         var result: [DetectedProcess] = []
-        for line in output.split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            guard parts.count >= 2, let pid = pid_t(parts[0]) else { continue }
-            let cmd = String(parts[1])
-            // Extract the workerId as the pattern `worker-<digits>`. Uses
-            // the mcp-cfg fragment so we get exactly one match per pid.
-            guard let match = cmd.range(of: #"worker-\d+"#, options: .regularExpression) else { continue }
-            let workerId = String(cmd[match])
-            let stat = await processStat(pid: pid)
+        for p in listed {
+            let stat = await processStat(pid: p.pid)
             // Skip zombies — signals are no-ops against a terminated process.
             if stat == "Z" { continue }
-            let age = await processAge(pid: pid)
-            result.append(DetectedProcess(pid: pid, workerId: workerId, ageSeconds: age, stat: stat))
+            let age = await processAge(pid: p.pid)
+            result.append(DetectedProcess(pid: p.pid, workerId: p.workerId, ageSeconds: age, stat: stat))
         }
         return result
     }
@@ -138,7 +166,10 @@ enum GhostWorkerReaper {
     /// line so we can distinguish which invocation caught which ghost.
     @discardableResult
     static func reap(dbPool: DatabasePool, logger: Logger, source: String) async -> Int {
-        let detected = await enumerateWorkerProcesses()
+        guard let detected = await enumerateWorkerProcesses() else {
+            logger.warning("GhostWorkerReaper[\(source)]: process liveness unknown (pgrep failed or unparseable); skipping this pass")
+            return 0
+        }
         guard !detected.isEmpty else { return 0 }
 
         let live: Set<String>

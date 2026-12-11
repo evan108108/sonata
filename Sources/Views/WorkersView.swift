@@ -354,9 +354,14 @@ class WorkerManager: ObservableObject {
         candidates: [(workerId: String, label: String, sessionId: String)]
     ) async -> [String] {
         let knownIds = Set(workers.map { $0.id })
+        // Unknown liveness adopts nothing: adoption needs a known pid. Two
+        // pids for one workerId (a restart overlapping its predecessor) keep
+        // the first; uniqueKeysWithValues would trap on them, a path that
+        // never ran on real data while pgrep returned nothing (pre-12/11).
         let livePidByWorkerId: [String: pid_t] = Dictionary(
-            uniqueKeysWithValues: await GhostWorkerReaper.enumerateWorkerProcesses()
-                .map { ($0.workerId, $0.pid) }
+            (await GhostWorkerReaper.enumerateWorkerProcesses() ?? [])
+                .map { ($0.workerId, $0.pid) },
+            uniquingKeysWith: { first, _ in first }
         )
         var adopted: [String] = []
         for c in candidates {
@@ -589,9 +594,16 @@ class WorkerManager: ObservableObject {
         var displacedSet = Set(plan.toDisplace)
         var toSpawn = plan.toSpawn
         if !displacedSet.isEmpty {
-            let liveWorkerIds: Set<String> = Set(
-                await GhostWorkerReaper.enumerateWorkerProcesses().map { $0.workerId }
-            )
+            // Unknown liveness (pgrep failed or unparseable) counts every
+            // candidate as alive: displacing a live worker strands its
+            // session outside the pool with its SSE stream still open.
+            let liveWorkerIds: Set<String>
+            if let processes = await GhostWorkerReaper.enumerateWorkerProcesses() {
+                liveWorkerIds = Set(processes.map { $0.workerId })
+            } else {
+                print("[pool] process liveness unknown — displacing nothing this pass")
+                liveWorkerIds = displacedSet
+            }
             var kept: [String] = []
             for staleId in plan.toDisplace {
                 guard let stale = workers.first(where: { $0.id == staleId }) else { continue }
@@ -722,7 +734,7 @@ class WorkerManager: ObservableObject {
         let coordPid = await worker.coordinator?.terminalView?.process?.shellPid ?? 0
         var pgrepPid: pid_t = 0
         if spawnedPid == 0 && coordPid == 0 {
-            pgrepPid = await GhostWorkerReaper.enumerateWorkerProcesses()
+            pgrepPid = (await GhostWorkerReaper.enumerateWorkerProcesses() ?? [])
                 .first(where: { $0.workerId == workerId })?.pid ?? 0
         }
         let shellPid: pid_t = spawnedPid > 0 ? spawnedPid

@@ -5,8 +5,8 @@ import GRDB
 // Plan §9 test 2 — Tools/call round-trip for complete_event + fail_event,
 // plus the §12 G1 idempotency gate (R11 in §10).
 //
-// G1 is load-bearing because Phase B's MCPEventPusher.knownWorkerEventIds
-// is an in-memory set that resets on every Sonata.app boot. When the app
+// G1 is load-bearing because Phase B's MCPEventPusher.pushedWorkerEvents
+// is an in-memory map that resets on every Sonata.app boot. When the app
 // restarts, every still-pending row re-emits — and any worker that already
 // completed mid-flight will receive a duplicate channel push and call
 // complete_event a second time for the same event_id. If that second call

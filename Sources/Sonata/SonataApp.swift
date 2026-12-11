@@ -784,9 +784,11 @@ private func resurrectAbandonedPoolSlots(dbPool: DatabasePool, logger: Logger) a
     // worker — DO NOT delete or respawn. GhostWorkerReaper's periodic
     // run on the same cadence handles unregistered live processes; this
     // path is only for genuinely-dead workers.
-    let liveWorkerIds = Set(
-        await GhostWorkerReaper.enumerateWorkerProcesses().map { $0.workerId }
-    )
+    guard let liveProcesses = await GhostWorkerReaper.enumerateWorkerProcesses() else {
+        logger.warning("resurrectAbandonedPoolSlots: process liveness unknown; deleting no rows this pass")
+        return
+    }
+    let liveWorkerIds = Set(liveProcesses.map { $0.workerId })
     for row in candidates {
         if liveWorkerIds.contains(row.workerId) {
             logger.info("resurrectAbandonedPoolSlots: skipping \(row.sessionLabel) workerId=\(row.workerId) — process still alive")

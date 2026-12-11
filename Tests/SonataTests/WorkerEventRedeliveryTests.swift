@@ -177,6 +177,46 @@ final class WorkerEventRedeliveryTests: XCTestCase {
         XCTAssertEqual(frames[1].meta["delivery"], "2")
     }
 
+    func testReassignedEventIsPushedToNewAssigneeBySamePusher() async throws {
+        // Event bb71d66b, 2026-12-11. The pusher reached worker-7709965265, then
+        // predecessor-cleanup re-pended the event and assignPendingToIdleWorkers
+        // gave it to worker-5570324408 4.8s later, all inside ONE running
+        // pusher. The pusher's dedupe keyed on the event id alone, so the new
+        // assignee never got a frame and lastDeliveredToSession kept naming the
+        // old session. The test above builds a second pusher (a relaunch) and
+        // so could not see it.
+        let pool = try makePool()
+        let sink = Sink()
+        let pusher = makePusher(pool, sink)
+        try await insertAssignedEvent(pool, to: workerA)
+        await pusher.pushPendingWorkerEvents()
+
+        try await pool.write { [eventId, workerB] db in
+            try db.execute(sql: "UPDATE workerEvents SET status = 'pending', assignedTo = NULL WHERE id = ?",
+                           arguments: [eventId])
+            try db.execute(sql: "UPDATE workerEvents SET status = 'assigned', assignedTo = ? WHERE id = ?",
+                           arguments: [workerB, eventId])
+        }
+        await pusher.pushPendingWorkerEvents()
+        // A further tick must not push to B again.
+        await pusher.pushPendingWorkerEvents()
+
+        let frames = await sink.frames
+        XCTAssertEqual(frames.map(\.sessionKey), [workerA, workerB])
+        guard frames.count == 2 else { return }
+        XCTAssertEqual(frames[1].meta["redelivered"], "true")
+        XCTAssertEqual(frames[1].meta["delivery"], "2")
+
+        let row = try await pool.read { [eventId] db -> (count: Int?, session: String?) in
+            let r = try Row.fetchOne(db, sql: """
+                SELECT deliveryCount, lastDeliveredToSession FROM workerEvents WHERE id = ?
+                """, arguments: [eventId])
+            return (r?["deliveryCount"], r?["lastDeliveredToSession"])
+        }
+        XCTAssertEqual(row.count, 2)
+        XCTAssertEqual(row.session, workerB)
+    }
+
     // MARK: - Only a delivery that landed counts
 
     func testFailedPushIsNotCountedAsADelivery() async throws {
