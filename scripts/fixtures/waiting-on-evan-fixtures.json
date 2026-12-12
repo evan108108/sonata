@@ -1,5 +1,5 @@
 {
-  "_doc": "Self-test for waiting-on-evan.mjs. The #916 ask (thread fd6e94ef, sent 2026-12-07T15:00:13Z) as it stood on 2026-12-09 14:25Z: Evan had not replied by email, and the only trigger on the subject was 7a98c0f9, created 12/07 14:21:52Z for the ORIGINAL ask (a5666135). Its prompt did not name #916 or the thread until daily-learnings added leg 2b on 12/09. Message and prompts copied from AgentMail and calendar_all on 2026-12-09. The 48h grace: at 14:25Z the ask was 47.4h old (sent 12/07 15:00:13Z), so a sweep then reads it as too-new; the first daily run that can flag it is one after 12/09 15:00:13Z. The cases therefore judge at 12/09 15:01Z with the 14:25Z owner state, and one case pins the 14:25Z reading itself.",
+  "_doc": "Self-test for waiting-on-evan.mjs. The #916 ask (thread fd6e94ef, sent 2026-12-07T15:00:13Z) as it stood on 2026-12-09 14:25Z: Evan had not replied by email, and the only trigger on the subject was 7a98c0f9, created 12/07 14:21:52Z for the ORIGINAL ask (a5666135). Its prompt did not name #916 or the thread until daily-learnings added leg 2b on 12/09. Message and prompts copied from AgentMail and calendar_all on 2026-12-09. The 48h grace: at 14:25Z the ask was 47.4h old (sent 12/07 15:00:13Z), so a sweep then reads it as too-new; the first daily run that can flag it is one after 12/09 15:00:13Z. The cases therefore judge at 12/09 15:01Z with the 14:25Z owner state, and one case pins the 14:25Z reading itself. AFK-tag cases (added 2026-12-12): the Snøhetta ask f8aace0a went out as \"[AFK-#session-…] X\"; Evan answered \"Archive is correct\" on the untagged fork effbc79c (\"Re: X\", 12/09 20:32:33Z), so normSubject must strip a leading AFK tag mixed with Re:/Fwd: in any order. Ask body is an excerpt of the real message (its ask lines kept); timestamps and ids copied from AgentMail on 12/12.",
   "now": "2026-12-09T15:01:00Z",
   "message": {
     "thread_id": "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888",
@@ -164,6 +164,126 @@
           "at": "2026-12-07T10:00:00Z"
         }
       },
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "AFK-tagged ask (f8aace0a) is answered by Evan's reply on the untagged \"Re:\" fork (effbc79c, 12/09 20:32Z)",
+      "now": "2026-12-12T14:40:00Z",
+      "owners": [],
+      "message": {
+        "thread_id": "f8aace0a-6289-4dbd-8fb0-d0ee98db2472",
+        "message_id": "<010001a22e6de723-c968e517-aadf-4ffe-9c0e-66a644d408b2-000000@email.amazonses.com>",
+        "subject": "[AFK-#session-b929598e8f5641b4] Snohetta scoring complete — 9,322 scored, 49 unscorable",
+        "timestamp": "2026-11-30T21:48:04.197Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Snohetta sweep is done (15:57–21:50 UTC, ~6h, ~$10-11 OpenRouter, zero production credits).\n\nUNSCORABLE: 49 leads, both classes deterministic — I re-ran them per your instruction and they fail identically every time:\n- 48 visibility-filter blocks: attached in one batch on 2026-10-16, no longer pass snohetta's sector/region filter, so contacts-research 404s. Re-ran all 48 → 48 identical 404s. Fix is widening the filter or archiving the refs (like loci's 19) — your call, I won't touch them.\n- 1 orphan ref (1b8646fb-fb33-49a6-b486-6f2e93fdfbde): its global catalog row was removed after attachment — \"Lead not found in tenant or global DB\". Can never score; archive candidate.\n\nReply \"back\" when you return, or tell me what to do with the 48+1.\n\n— Sona"
+      },
+      "evanMessages": [
+        {
+          "thread_id": "effbc79c-36d5-4e9a-a1e0-ef591395e008",
+          "subject": "Re: Snohetta scoring complete — 9,322 scored, 49 unscorable",
+          "timestamp": "2026-12-09T20:32:33.000Z"
+        }
+      ],
+      "expect": "answered"
+    },
+    {
+      "name": "control: same AFK-tagged ask, Evan's newer message on another thread has a different subject, so it stays ORPHAN",
+      "now": "2026-12-12T14:40:00Z",
+      "owners": [],
+      "message": {
+        "thread_id": "f8aace0a-6289-4dbd-8fb0-d0ee98db2472",
+        "message_id": "<010001a22e6de723-c968e517-aadf-4ffe-9c0e-66a644d408b2-000000@email.amazonses.com>",
+        "subject": "[AFK-#session-b929598e8f5641b4] Snohetta scoring complete — 9,322 scored, 49 unscorable",
+        "timestamp": "2026-11-30T21:48:04.197Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Snohetta sweep is done (15:57–21:50 UTC, ~6h, ~$10-11 OpenRouter, zero production credits).\n\nUNSCORABLE: 49 leads, both classes deterministic — I re-ran them per your instruction and they fail identically every time:\n- 48 visibility-filter blocks: attached in one batch on 2026-10-16, no longer pass snohetta's sector/region filter, so contacts-research 404s. Re-ran all 48 → 48 identical 404s. Fix is widening the filter or archiving the refs (like loci's 19) — your call, I won't touch them.\n- 1 orphan ref (1b8646fb-fb33-49a6-b486-6f2e93fdfbde): its global catalog row was removed after attachment — \"Lead not found in tenant or global DB\". Can never score; archive candidate.\n\nReply \"back\" when you return, or tell me what to do with the 48+1.\n\n— Sona"
+      },
+      "evanMessages": [
+        {
+          "thread_id": "effbc79c-36d5-4e9a-a1e0-ef591395e008",
+          "subject": "Re: Two AdaptEngine bugs with no owner: want me to open the fix PRs?",
+          "timestamp": "2026-12-09T20:32:33.000Z"
+        }
+      ],
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "tag after Re: (\"Re: [AFK-#…] X\") still groups with \"Re: X\"",
+      "now": "2026-12-12T14:40:00Z",
+      "owners": [],
+      "message": {
+        "thread_id": "f8aace0a-6289-4dbd-8fb0-d0ee98db2472",
+        "message_id": "<010001a22e6de723-c968e517-aadf-4ffe-9c0e-66a644d408b2-000000@email.amazonses.com>",
+        "subject": "Re: [AFK-#session-b929598e8f5641b4] Snohetta scoring complete — 9,322 scored, 49 unscorable",
+        "timestamp": "2026-11-30T21:48:04.197Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Snohetta sweep is done (15:57–21:50 UTC, ~6h, ~$10-11 OpenRouter, zero production credits).\n\nUNSCORABLE: 49 leads, both classes deterministic — I re-ran them per your instruction and they fail identically every time:\n- 48 visibility-filter blocks: attached in one batch on 2026-10-16, no longer pass snohetta's sector/region filter, so contacts-research 404s. Re-ran all 48 → 48 identical 404s. Fix is widening the filter or archiving the refs (like loci's 19) — your call, I won't touch them.\n- 1 orphan ref (1b8646fb-fb33-49a6-b486-6f2e93fdfbde): its global catalog row was removed after attachment — \"Lead not found in tenant or global DB\". Can never score; archive candidate.\n\nReply \"back\" when you return, or tell me what to do with the 48+1.\n\n— Sona"
+      },
+      "evanMessages": [
+        {
+          "thread_id": "effbc79c-36d5-4e9a-a1e0-ef591395e008",
+          "subject": "Re: Snohetta scoring complete — 9,322 scored, 49 unscorable",
+          "timestamp": "2026-12-09T20:32:33.000Z"
+        }
+      ],
+      "expect": "answered"
+    },
+    {
+      "name": "tag before Re: (\"[AFK-#…] Re: X\") still groups with \"Re: X\"",
+      "now": "2026-12-12T14:40:00Z",
+      "owners": [],
+      "message": {
+        "thread_id": "f8aace0a-6289-4dbd-8fb0-d0ee98db2472",
+        "message_id": "<010001a22e6de723-c968e517-aadf-4ffe-9c0e-66a644d408b2-000000@email.amazonses.com>",
+        "subject": "[AFK-#session-b929598e8f5641b4] Re: Snohetta scoring complete — 9,322 scored, 49 unscorable",
+        "timestamp": "2026-11-30T21:48:04.197Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Snohetta sweep is done (15:57–21:50 UTC, ~6h, ~$10-11 OpenRouter, zero production credits).\n\nUNSCORABLE: 49 leads, both classes deterministic — I re-ran them per your instruction and they fail identically every time:\n- 48 visibility-filter blocks: attached in one batch on 2026-10-16, no longer pass snohetta's sector/region filter, so contacts-research 404s. Re-ran all 48 → 48 identical 404s. Fix is widening the filter or archiving the refs (like loci's 19) — your call, I won't touch them.\n- 1 orphan ref (1b8646fb-fb33-49a6-b486-6f2e93fdfbde): its global catalog row was removed after attachment — \"Lead not found in tenant or global DB\". Can never score; archive candidate.\n\nReply \"back\" when you return, or tell me what to do with the 48+1.\n\n— Sona"
+      },
+      "evanMessages": [
+        {
+          "thread_id": "effbc79c-36d5-4e9a-a1e0-ef591395e008",
+          "subject": "Re: Snohetta scoring complete — 9,322 scored, 49 unscorable",
+          "timestamp": "2026-12-09T20:32:33.000Z"
+        }
+      ],
+      "expect": "answered"
+    },
+    {
+      "name": "a non-AFK bracket tag ([AE-192 autobump]) is task-meaningful and is NOT stripped",
+      "now": "2026-12-12T14:40:00Z",
+      "owners": [],
+      "message": {
+        "thread_id": "f8aace0a-6289-4dbd-8fb0-d0ee98db2472",
+        "message_id": "<010001a22e6de723-c968e517-aadf-4ffe-9c0e-66a644d408b2-000000@email.amazonses.com>",
+        "subject": "[AE-192 autobump] Snohetta scoring complete — 9,322 scored, 49 unscorable",
+        "timestamp": "2026-11-30T21:48:04.197Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Snohetta sweep is done (15:57–21:50 UTC, ~6h, ~$10-11 OpenRouter, zero production credits).\n\nUNSCORABLE: 49 leads, both classes deterministic — I re-ran them per your instruction and they fail identically every time:\n- 48 visibility-filter blocks: attached in one batch on 2026-10-16, no longer pass snohetta's sector/region filter, so contacts-research 404s. Re-ran all 48 → 48 identical 404s. Fix is widening the filter or archiving the refs (like loci's 19) — your call, I won't touch them.\n- 1 orphan ref (1b8646fb-fb33-49a6-b486-6f2e93fdfbde): its global catalog row was removed after attachment — \"Lead not found in tenant or global DB\". Can never score; archive candidate.\n\nReply \"back\" when you return, or tell me what to do with the 48+1.\n\n— Sona"
+      },
+      "evanMessages": [
+        {
+          "thread_id": "effbc79c-36d5-4e9a-a1e0-ef591395e008",
+          "subject": "Re: Snohetta scoring complete — 9,322 scored, 49 unscorable",
+          "timestamp": "2026-12-09T20:32:33.000Z"
+        }
+      ],
       "expect": "ORPHAN"
     }
   ]

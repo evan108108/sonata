@@ -125,7 +125,15 @@ const ASK_PHRASE_RE = /\b(want me to|should i|ok to|okay to|may i|your call)\b/i
 const URL_RE = /\bhttps?:\/\/\S+/g;
 const REF_RE = /#\d{2,6}\b|\b(?:AE|ADA|AL|SCT)-\d+\b/gi;
 const QUOTE_HEADER_RE = /^On .+wrote:\s*$/m;
-const SUBJECT_PREFIX_RE = /^\s*((re|fwd?|fw)\s*:\s*)+/i;
+// Leading Re:/Fwd: and AFK routing tags, in any order. An ask sent while AFK
+// is "[AFK-#session-<hex>] X"; its re-ask is a fresh "Re: X" send without the
+// tag (the self-reply hook forces the fork), and Evan's answer lands there.
+// Without this the two never group: f8aace0a (Snøhetta) stayed "waiting" 12
+// days after Evan answered "Archive is correct" on fork effbc79c (12/10).
+// Only the AFK tag goes: it names a session, not a topic. Other bracket tags
+// on this inbox ([AE-192 autobump], [AE-192 floor-probe], [AE-231],
+// [Supervisor], [scout-driftmon]) name a ticket or stream, so they stay.
+const SUBJECT_PREFIX_RE = /^\s*(?:(?:re|fwd?)\s*:\s*|\[AFK(?:-#|:)[^\]]*\]\s*)+/i;
 
 const args = new Set(process.argv.slice(2));
 const ACT = args.has("--act");
