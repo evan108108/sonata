@@ -7,7 +7,7 @@ metadata:
 
 # Sonata Supervisor Health Check
 
-Run this checklist on every `check` event from the sonata-bridge channel. All actions use MCP tools — never shell commands.
+Run this checklist on every `check` event from the sonata-bridge channel. All actions use MCP tools — never shell commands. The one exception is the read-only `sqlite3 -readonly` query in step 7, because no MCP tool returns the delivery columns it needs.
 
 ## Run in Parallel First
 
@@ -95,6 +95,50 @@ For tasks with `status: "failed"` and `retryCount < 3`:
 ### 6. Dispatch Verification
 After clearing stale blockers (step 2), confirm newly-unblocked tasks actually get claimed within 1-2 cycles. If a task stays pending with empty `blockedBy` for 2+ cycles, investigate and report.
 
+### 7. Assigned-but-Undelivered Check
+A worker can show `busy` on an event whose channel frame never reached it. It then sits busy and does nothing, with a fresh heartbeat, so steps 3–4 never fire. On 12/11 this happened to bb71d66b, abe825e3 (#946) and f1acbd09 (#947), and twice the only detector was Evan asking "why is that worker busy?". Sonata 2a592a8 fixes that one cause (the pusher deduped by event id instead of id + assignee). This step watches for the symptom, so a different cause is caught too.
+
+**Fields.** Measured 12/12; use these names exactly:
+- `worker_list` gives `workerId`, `sessionLabel`, `status`, `currentEventId` and `assignedAt`.
+- The `workerEvents` row has `assignedTo`, `assignedAt`, `deliveryCount`, `firstDeliveredAt` and `lastDeliveredToSession`.
+- `lastDeliveredToSession` holds a **workerId** (for example `worker-8528604732`), never a sessionLabel. Both writers record the assignee's workerId: the SSE pusher after a push lands, and `worker_event_claim`.
+- `worker_event_recent` does NOT return `deliveryCount` or `lastDeliveredToSession`, so read them from the DB, read-only.
+
+**Query.** Run it on every check. It classifies every busy worker and also prints a planted known-strand control row:
+```
+sqlite3 -readonly -header -separator ' | ' ~/.sonata/sonata.db "
+SELECT w.sessionLabel AS label, w.workerId, e.id AS eventId, e.assignedTo, e.deliveryCount AS dc, IFNULL(e.lastDeliveredToSession,'-') AS lastTo,
+  (CAST(strftime('%s','now') AS INTEGER)*1000 - e.assignedAt)/60000 AS ageMin,
+  CASE WHEN e.id IS NULL THEN 'NO-EVENT-ROW'
+       WHEN e.deliveryCount = 0 OR e.lastDeliveredToSession IS NOT w.workerId THEN
+         CASE WHEN CAST(strftime('%s','now') AS INTEGER)*1000 - e.assignedAt > 300000 THEN 'STRANDED' ELSE 'UNDELIVERED-<5MIN' END
+       ELSE 'DELIVERED' END AS verdict
+FROM workers w LEFT JOIN workerEvents e ON e.id = w.currentEventId
+WHERE w.status = 'busy' AND IFNULL(w.currentEventId,'') <> ''
+UNION ALL
+SELECT 'CONTROL(12/11 strand)', e.assignedTo, e.id, e.assignedTo, e.deliveryCount, IFNULL(e.lastDeliveredToSession,'-'), NULL,
+  CASE WHEN e.deliveryCount = 0 OR e.lastDeliveredToSession IS NOT e.assignedTo THEN 'STRANDED' ELSE 'DELIVERED' END
+FROM workerEvents e WHERE e.id LIKE 'f1acbd09%';"
+```
+
+**Read the controls before trusting any verdict.**
+- The `CONTROL(12/11 strand)` row must say `STRANDED`. It was delivered to worker-6082052902 and then re-assigned to worker-7709966713. If it says `DELIVERED`, or the query errors, the check is broken: log ALERT "undelivered check broken" and act on nothing. If the control row is missing entirely, the 12/11 row was pruned. Say so in the report and rely on the DELIVERED control alone.
+- At least one busy worker that is genuinely working should come back `DELIVERED`. If every busy worker is `STRANDED` at once, suspect the query (for example, a label compared against a workerId) before suspecting the pool. Re-read the field list above, and do not DM anyone.
+
+**Rule.** `STRANDED` means `deliveryCount = 0` or `lastDeliveredToSession ≠ workerId`, and the event was assigned more than 5 minutes ago.
+- `UNDELIVERED-<5MIN`: leave it alone; the push may still be in flight.
+- `NO-EVENT-ROW`: report it as NOTED.
+- `STRANDED`, first sighting. Check this by searching memory for the event id with `mem_search "<eventId> assigned-undelivered"`.
+  1. `dm_send(target: <sessionLabel>, fromSessionId: "supervisor", context: "assigned-undelivered", body: "worker_list shows event <eventId> assigned to you but it was never delivered; start it from worker_event_recent/the task payload")`. Record the result: sent, not_live or not_found.
+  2. Log ALERT (`supervisor_alert`). Include the label, the event id, `dc` and `lastTo`, and the DM result.
+  3. `mem_store` an observation tagged `assigned-undelivered` that contains the event id and label.
+  4. **Do not reassign, re-queue, fail or kill.** The worker may be alive and able to start it.
+- `STRANDED`, the same event on a later check (the first-sighting memory exists), with no `assigned-undelivered-emailed` memory for it yet:
+  1. Email Evan **once**: `send_message` from `sona@agentmail.to` to `evan108108@gmail.com`, subject `[Supervisor] Event <eventId> assigned to <label> but never delivered`. Give the age, the fields and the DM result. Open with what he needs to do (usually nothing yet; you are telling him a worker is wedged).
+  2. Then `mem_store` a marker tagged `assigned-undelivered-emailed` that contains the event id.
+  3. After that, the event gets no further email; report it as NOTED until it clears.
+- **Report every run.** In the `complete_event` result, give one line per busy worker plus the control row, for example `step7: sona-worker-9 DELIVERED (dc=1 lastTo=self), CONTROL STRANDED ok`. This applies even when the run is otherwise SILENT. A step that ran and found nothing looks the same as a step that never ran, unless its output is in the report.
+
 ---
 
 ## Reporting Tiers
@@ -124,6 +168,8 @@ Always call `complete_event` as the final step.
 | `worker_purge` | Remove stale workers (triggers auto-spawn) |
 | `worker_heartbeat` | Update a worker's heartbeat |
 | `mem_store` | Save notes/alerts to memory |
+| `dm_send` | One-line nudge to a worker (step 7), target = its `sessionLabel` |
+| `mem_search` | Find a prior step-7 sighting by event id |
 | `complete_event` | Mark the check event done (always last) |
 | `fail_event` | Mark event failed if something went wrong processing it |
 
