@@ -804,9 +804,38 @@ public actor SchedulerActor {
     /// PATH and SHELL from SpawnEnvironment. Sonata's own PATH is launchd's bare
     /// one, so without the merge `node` and `gh` were "command not found" (exit
     /// 127) in every job that didn't use an absolute path (11/16).
+    /// How long a scheduler shell job may run before its process group is terminated.
+    static let shellTimeout: TimeInterval = 300
+
+    /// After the group gets SIGTERM, how long its members have to run their traps and
+    /// exit before whatever is left of the group gets SIGKILL.
+    static let shellKillGrace: TimeInterval = 5
+
+    private static let shellLogger = Logger(label: "sonata.scheduler.shell")
+
+    /// Run `command` under `/bin/zsh -c` and return its combined stdout and stderr.
+    ///
+    /// Timeout (changed 12/12 after the 12/11 scout-driftmon incident, memory 6e0e1b4b):
+    /// - The deadline is WALL-CLOCK (`DispatchWallTime`). A `DispatchTime` deadline is
+    ///   mach_absolute_time, which stops while the Mac sleeps, so on a sleeping laptop a
+    ///   300s timeout fired about 8.6 hours of wall-clock time after the job started.
+    /// - On timeout the job's PROCESS GROUP gets SIGTERM, then SIGKILL after `killGrace`
+    ///   if anything is left. Before, a child that ignored or outlived SIGTERM (a hung
+    ///   ssh, a trap that never exits) ran on with no deadline at all.
+    /// - Measured 12/12 on macOS 15.3: Foundation's `Process` starts the child as the
+    ///   leader of a new process group (child pgid == child pid != Sonata's pgid), and
+    ///   `Process.terminate()` already sends SIGTERM to that whole group: a TERM trap in
+    ///   the job's bash runs and backgrounded children die. A raw `kill(pid, SIGTERM)` of
+    ///   the zsh wrapper does NOT; it leaves bash and its children running under pid 1.
+    ///   Neither behaviour is documented by Apple, so the group is signalled explicitly,
+    ///   and only after `getpgid(pid) == pid` confirms the child leads its own group.
+    ///   Otherwise this falls back to `process.terminate()` and logs it. Never signal
+    ///   a group that is not the child's own: it could be Sonata's.
     static func runShellCommand(
         _ command: String,
-        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        timeout: TimeInterval = shellTimeout,
+        killGrace: TimeInterval = shellKillGrace
     ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             let state = ShellRunState()
@@ -843,13 +872,18 @@ public actor SchedulerActor {
                 }
             }
 
-            // Timeout: 5 minutes
+            // Wall-clock timeout: time the Mac spends asleep counts toward it.
             let timer = DispatchSource.makeTimerSource()
-            timer.schedule(deadline: .now() + 300)
+            timer.schedule(wallDeadline: .now() + timeout)
             timer.setEventHandler {
-                if process.isRunning {
-                    process.terminate()
-                }
+                guard process.isRunning else { return }
+                let signalled = SchedulerActor.terminateJobGroup(
+                    pid: process.processIdentifier,
+                    command: command,
+                    timeout: timeout,
+                    killGrace: killGrace
+                )
+                if !signalled { process.terminate() }
             }
 
             process.terminationHandler = { proc in
@@ -877,6 +911,34 @@ public actor SchedulerActor {
 
             timer.resume()
         }
+    }
+
+    /// SIGTERM the job's process group, then SIGKILL whatever is left of it after
+    /// `killGrace`. Returns false, having sent nothing, if the child is not its own
+    /// group leader; the caller then falls back to `process.terminate()`.
+    /// See `runShellCommand`.
+    private static func terminateJobGroup(
+        pid: pid_t,
+        command: String,
+        timeout: TimeInterval,
+        killGrace: TimeInterval
+    ) -> Bool {
+        guard pid > 0 else { return false }
+        let label = String(command.prefix(80))
+        guard getpgid(pid) == pid else {
+            shellLogger.warning("Shell job timed out after \(Int(timeout))s but pid \(pid) is not its own process-group leader; falling back to Process.terminate(), no SIGKILL escalation: \(label)")
+            return false
+        }
+        shellLogger.warning("Shell job timed out after \(Int(timeout))s; SIGTERM to process group \(pid): \(label)")
+        kill(-pid, SIGTERM)
+        DispatchQueue.global().asyncAfter(wallDeadline: .now() + killGrace) {
+            // kill(-pgid, 0) fails with ESRCH once no member of the group is left.
+            // Checking first keeps SIGKILL off a group id the system has since reused.
+            guard kill(-pid, 0) == 0 else { return }
+            shellLogger.warning("Process group \(pid) still alive \(killGrace)s after SIGTERM; sending SIGKILL: \(label)")
+            kill(-pid, SIGKILL)
+        }
+        return true
     }
 }
 

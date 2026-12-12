@@ -150,4 +150,92 @@ final class SchedulerShellCommandTests: XCTestCase {
         XCTAssertTrue(output.contains("parent-done"), "output was: \(output)")
         XCTAssertLessThan(elapsed, 10, "must complete on the grace path, not wait for the grandchild")
     }
+
+    // MARK: - Timeout kills the job's process group (12/11 scout-driftmon incident, 6e0e1b4b)
+    //
+    // Mutation controls, run 12/12 on macOS 15.3:
+    // - Timeout that sends kill(wrapperPid, SIGTERM) only: (a), (b) and (c) all fail. The
+    //   job's bash and children are reparented to pid 1, the trap never runs, sleeps survive.
+    // - The old `process.terminate()`: (a) and (b) PASS, because Foundation's terminate()
+    //   already signals the child's whole process group on Darwin; only (c) fails, since
+    //   nothing escalated to SIGKILL. (a) and (b) guard the group semantics that
+    //   runShellCommand now provides explicitly rather than through undocumented
+    //   Foundation behaviour.
+
+    /// A unique `sleep` duration doubles as a pgrep marker (`sleep 600.<n>` is valid).
+    private func uniqueSleepMarker() -> String {
+        "600.\(UInt32.random(in: 100_000...999_999))"
+    }
+
+    private func survivors(of marker: String) async -> [String] {
+        guard let outcome = await OffPoolProcess.run("/usr/bin/pgrep", ["-f", "sleep \(marker)"]) else { return [] }
+        return outcome.text.split(separator: "\n").map(String.init)
+    }
+
+    private func reap(_ marker: String) async {
+        _ = await OffPoolProcess.run("/usr/bin/pkill", ["-KILL", "-f", "sleep \(marker)"])
+    }
+
+    /// (a) A TERM trap in the job must run on timeout. The trailing `; echo after` keeps
+    /// zsh alive as a wrapper (a lone command would be exec'd), as in real scheduler jobs.
+    func testTimeoutRunsTheJobsTermTrap() async throws {
+        let marker = uniqueSleepMarker()
+        defer { Task { await self.reap(marker) } }
+        do {
+            _ = try await SchedulerActor.runShellCommand(
+                "bash -c 'trap \"echo TRAPPED; exit 0\" TERM; sleep \(marker)'; echo after",
+                timeout: 1,
+                killGrace: 2
+            )
+            XCTFail("a timed-out job must not report success")
+        } catch let SchedulerError.shellFailed(_, output) {
+            XCTAssertTrue(output.contains("TRAPPED"), "the job's TERM trap never ran; output was: \(output)")
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let left = await survivors(of: marker)
+        XCTAssertTrue(left.isEmpty, "sleep \(marker) survived the timeout: pids \(left)")
+    }
+
+    /// (b) A backgrounded child must not survive the timeout.
+    func testTimeoutLeavesNoBackgroundedChild() async throws {
+        let marker = uniqueSleepMarker()
+        defer { Task { await self.reap(marker) } }
+        do {
+            _ = try await SchedulerActor.runShellCommand("sleep \(marker) & wait", timeout: 1, killGrace: 2)
+            XCTFail("a timed-out job must not report success")
+        } catch SchedulerError.shellFailed {}
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let left = await survivors(of: marker)
+        XCTAssertTrue(left.isEmpty, "backgrounded sleep \(marker) survived the timeout: pids \(left)")
+    }
+
+    /// (c) A child that ignores SIGTERM gets SIGKILL after the grace. SIG_IGN is inherited
+    /// across exec, so `trap '' TERM` makes the sleep itself immune to TERM.
+    func testTimeoutEscalatesToSigkillWhenTermIsIgnored() async throws {
+        let marker = uniqueSleepMarker()
+        defer { Task { await self.reap(marker) } }
+        // Timeout at t=1s (SIGTERM), SIGKILL at t=3s. Sample at t=2s, between the two.
+        let run = Task {
+            _ = try? await SchedulerActor.runShellCommand(
+                "bash -c \"trap '' TERM; sleep \(marker)\"; echo after",
+                timeout: 1,
+                killGrace: 2
+            )
+        }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        // Control: after SIGTERM but before the grace ends, the TERM-immune sleep must
+        // still be alive, or this test cannot tell SIGKILL from SIGTERM.
+        let afterTerm = await survivors(of: marker)
+        await run.value
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let afterKill = await survivors(of: marker)
+        XCTAssertFalse(afterTerm.isEmpty, "control: the TERM-immune sleep should outlive SIGTERM until the grace ends")
+        XCTAssertTrue(afterKill.isEmpty, "TERM-immune sleep \(marker) survived SIGKILL escalation: pids \(afterKill)")
+    }
+
+    /// A job that finishes before its timeout is untouched: same output, no signal.
+    func testFastJobUnderInjectedTimeoutCompletesNormally() async throws {
+        let output = try await SchedulerActor.runShellCommand("echo quick", timeout: 5, killGrace: 1)
+        XCTAssertEqual(output.trimmingCharacters(in: .whitespacesAndNewlines), "quick")
+    }
 }
