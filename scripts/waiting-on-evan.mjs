@@ -121,7 +121,10 @@ const TASK_TITLE_PREFIX = "Waiting on Evan:";
 const PARKED_PHRASE = "I won't ask again";
 const PARKED_RE = /\bI won['’]t ask again\b/i;
 
-const ASK_PHRASE_RE = /\b(want me to|should i|ok to|okay to|may i|your call)\b/i;
+// "Reply 'deploy' and I will run it" asks with no "?": the 12/12 deploy ask
+// (fc0c54a6) read as no-ask that way. Only a quoted word after "reply" counts,
+// and not the AFK sign-off (Reply "back" to exit AFK).
+const ASK_PHRASE_RE = /\b(?:(?:want me to|should i|ok to|okay to|may i|your call)\b|reply\s+(?:with\s+)?["'“‘](?!back["'”’]))/i;
 const URL_RE = /\bhttps?:\/\/\S+/g;
 const REF_RE = /#\d{2,6}\b|\b(?:AE|ADA|AL|SCT)-\d+\b/gi;
 const QUOTE_HEADER_RE = /^On .+wrote:\s*$/m;

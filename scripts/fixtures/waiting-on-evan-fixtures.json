@@ -285,6 +285,60 @@
         }
       ],
       "expect": "ORPHAN"
+    },
+    {
+      "name": "the 12/12 deploy ask (fc0c54a6) has no \"?\", only \"Reply ...\" with a quoted word: it is an ask",
+      "now": "2026-12-15T15:30:00Z",
+      "message": {
+        "thread_id": "fc0c54a6-50c7-41c9-83b8-3a78db1deaa6",
+        "message_id": "<010001a26ac53047-0b9543fe-e11c-48dd-abb6-af57a042e83e-000000@email.amazonses.com>",
+        "subject": "Sonata fix 2a592a8 still not deployed",
+        "timestamp": "2026-12-12T15:00:37.520Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "A Sonata fix is on main but not running. Until it is deployed: (1) a task can be handed to a worker that never sees it, which leaves that worker stuck busy, as happened to sona-worker-10 and PR #947 on 12/11; (2) the cleanup that should stop orphaned worker processes does nothing, so old sessions keep running and can still receive tasks. Deploying restarts Sonata, and its cleanup will then stop every worker process the pool no longer tracks (21 when counted at 12/12 15:00Z). Reply 'deploy' and a worker will run /deploy-local.\n\n— Sona"
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "control: \"No reply needed\" is not an ask",
+      "now": "2026-12-15T15:30:00Z",
+      "message": {
+        "thread_id": "fc0c54a6-50c7-41c9-83b8-3a78db1deaa6",
+        "message_id": "<010001a26ac53047-0b9543fe-e11c-48dd-abb6-af57a042e83e-000000@email.amazonses.com>",
+        "subject": "Sonata fix 2a592a8 still not deployed",
+        "timestamp": "2026-12-12T15:00:37.520Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "The deploy finished and all checks passed. No reply needed."
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "no-ask"
+    },
+    {
+      "name": "control: the AFK sign-off (Reply \"back\" to exit AFK, 59860d1e) is not an ask",
+      "now": "2026-12-15T15:30:00Z",
+      "message": {
+        "thread_id": "fc0c54a6-50c7-41c9-83b8-3a78db1deaa6",
+        "message_id": "<010001a26ac53047-0b9543fe-e11c-48dd-abb6-af57a042e83e-000000@email.amazonses.com>",
+        "subject": "Sonata fix 2a592a8 still not deployed",
+        "timestamp": "2026-12-12T15:00:37.520Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "The service-auth flip is live.\n\nI am in AFK mode and will stay quiet unless something needs your input. Reply \"back\" to exit AFK."
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "no-ask"
     }
   ]
 }
