@@ -494,6 +494,19 @@ func ensureBundledHooks() {
             timeoutSeconds: 5,
             matcher: "Bash"
         ),
+        // Checks an email reply at the moment it is sent. It blocks a reply to
+        // our own sent message (the mail would come back to us), and holds a
+        // reply once when the thread has something newer than the message being
+        // answered, so two sessions on one thread don't both answer. Fails
+        // open. Evan approved the install on 2026-12-14 (thread 4723d6a3).
+        // Now that it is listed here, a deploy IS the install: later changes to
+        // the file need Evan's OK before a deploy, then a guard-fingerprint pin.
+        HookInstall(
+            filename: "pre-tool-use-email-self-reply-guardrail.js",
+            event: "PreToolUse",
+            timeoutSeconds: 8,
+            matcher: "mcp__agentmail__reply_to_message|mcp__sonata-bridge__email_reply"
+        ),
     ]
 
     // Hooks we've shipped in the past and now want removed from users'
