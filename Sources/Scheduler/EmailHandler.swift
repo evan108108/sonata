@@ -17,6 +17,17 @@ actor EmailHandler {
     /// webhook path silently breaks, polling resumes after this window.
     static let webhookQuietWindowMs: Int64 = 5 * 60 * 1000
 
+    /// How far before an inbox's last stored email the backlog check reaches.
+    /// That email's `receivedAt` is when Sonata stored it, and another message
+    /// can have been waiting since before then: for up to one webhook quiet
+    /// window plus the poll that follows it. One extra poll interval is margin.
+    static let backlogOverlapMs: Int64 =
+        webhookQuietWindowMs + 2 * Int64(pollIntervalSeconds) * 1000
+
+    /// The oldest mail a restart will still hand to a worker. After a longer
+    /// outage, anything older is stored as read.
+    static let backlogMaxAgeMs: Int64 = 7 * 24 * 60 * 60 * 1000
+
     // MARK: - State
 
     private let dbPool: DatabasePool
@@ -32,8 +43,25 @@ actor EmailHandler {
     /// Set of email IDs we've already seen (seeded from DB on startup).
     private var knownEmailIds: Set<String> = []
 
-    /// Whether we've completed the first poll (used to seed known IDs without triggering).
-    private var initialized = false
+    /// When this handler started.
+    private var startedAtMs: Int64 = nowMs()
+
+    /// Per inbox: when Sonata last stored an email BEFORE this start. Read once
+    /// in `prime()`, ahead of any poll or webhook that could store a new one.
+    private var lastStoredBeforeStartMs: [String: Int64] = [:]
+
+    /// Per inbox: message IDs from this run's first successful thread listing
+    /// that haven't been handled yet. These were waiting when Sonata came up,
+    /// so each is either mail that arrived while it was down or old history —
+    /// `backlogCutoffMs` decides. No entry = the inbox hasn't been listed yet.
+    /// IDs survive a poll that throws partway, so the next poll judges the rest
+    /// by the same rule.
+    private var backlogIds: [String: Set<String>] = [:]
+
+    /// IDs inside `storeAndRoute` / `redispatchPending` right now. Their rows
+    /// are 'unread' with no worker event yet, which is also what a stranded
+    /// email looks like to `dispatchPendingUnreadEmails`.
+    private var routingIds: Set<String> = []
 
     /// The polling task — cancelled on shutdown.
     private var pollTask: Task<Void, Never>?
@@ -89,10 +117,8 @@ actor EmailHandler {
     /// (and skipped if unconfigured) per poll, so e.g. an IMAP inbox works even with
     /// no AgentMail key.
     func start() async {
-        await seedKnownIds()
+        await prime()
 
-        // Prime the inbox list so the startup log shows accurate state.
-        currentInboxes = await loadInboxes()
         let inboxList = currentInboxes.map(\.address).joined(separator: ", ")
         logger.info("EmailHandler: starting (poll every \(Self.pollIntervalSeconds)s, inboxes: \(inboxList.isEmpty ? "none configured" : inboxList))")
 
@@ -105,6 +131,17 @@ actor EmailHandler {
         }
     }
 
+    /// Load what the first poll depends on. Must finish before this handler is
+    /// reachable by webhooks: the per-inbox last-stored times are only
+    /// "before this start" if nothing has been stored yet.
+    func prime() async {
+        startedAtMs = nowMs()
+        await seedKnownIds()
+        await loadLastStoredTimes()
+        // Prime the inbox list so the startup log shows accurate state.
+        currentInboxes = await loadInboxes()
+    }
+
     /// Stop polling.
     func shutdown() {
         logger.info("EmailHandler: shutting down")
@@ -115,7 +152,7 @@ actor EmailHandler {
     // MARK: - Polling
 
     /// One poll cycle: for every configured inbox, fetch threads and process new unread emails.
-    private func poll() async {
+    func poll() async {
         // Reload from DB each cycle so config changes take effect within one poll.
         currentInboxes = await loadInboxes()
         if currentInboxes.isEmpty {
@@ -128,7 +165,11 @@ actor EmailHandler {
         for inbox in currentInboxes {
             // A webhook delivery fed this inbox within the quiet window —
             // polling it now is redundant; skip until the window lapses.
-            if nowMs() - (lastWebhookAtMs[inbox.address] ?? 0) < Self.webhookQuietWindowMs {
+            // Not before the first listing, though: a webhook only vouches for
+            // its own message, not for mail that arrived while Sonata was down.
+            let isFirstListing = backlogIds[inbox.address] == nil
+            if !isFirstListing,
+               nowMs() - (lastWebhookAtMs[inbox.address] ?? 0) < Self.webhookQuietWindowMs {
                 continue
             }
             let provider = resolver.provider(for: inbox)
@@ -136,18 +177,36 @@ actor EmailHandler {
                 logger.info("EmailHandler: skipping \(inbox.address) — provider '\(inbox.provider)' not configured")
                 continue
             }
+            let cutoffMs = Self.backlogCutoffMs(
+                lastStoredMs: lastStoredBeforeStartMs[inbox.address],
+                inboxCreatedAtMs: inbox.createdAtMs,
+                startedAtMs: startedAtMs)
+            var recovered = 0
+            var history = 0
             do {
                 let threads = try await provider.listThreads(inbox: inbox.address)
+                if isFirstListing {
+                    backlogIds[inbox.address] = Set(threads.map(\.lastMessageId))
+                }
 
                 for thread in threads {
                     let threadId = thread.threadId
                     let lastMessageId = thread.lastMessageId
                     if knownEmailIds.contains(lastMessageId) { continue }
+                    // knownEmailIds is seeded with the newest 200 only.
+                    if try await isStored(messageId: lastMessageId) {
+                        knownEmailIds.insert(lastMessageId)
+                        continue
+                    }
 
                     let message = try await provider.fetchMessage(
                         inbox: inbox.address,
                         messageId: lastMessageId
                     )
+                    // Claim it. A webhook for the same message can have been
+                    // ingested during the awaits above.
+                    guard knownEmailIds.insert(lastMessageId).inserted else { continue }
+                    let wasWaiting = backlogIds[inbox.address]?.remove(lastMessageId) != nil
 
                     let from = message.from
                     let subject = thread.subject ?? message.subject ?? ""
@@ -155,10 +214,7 @@ actor EmailHandler {
                     let timestamp = message.timestamp ?? ISO8601DateFormatter().string(from: Date())
 
                     // Skip messages this inbox sent itself
-                    if from.contains(inbox.address) {
-                        knownEmailIds.insert(lastMessageId)
-                        continue
-                    }
+                    if from.contains(inbox.address) { continue }
 
                     let record = EmailRecord(
                         messageId: lastMessageId,
@@ -171,10 +227,15 @@ actor EmailHandler {
                         attachments: message.attachments
                     )
 
-                    if !initialized {
-                        knownEmailIds.insert(lastMessageId)
-                        try? await storeEmail(record, status: "read")
-                        continue
+                    if wasWaiting {
+                        // No readable timestamp = can't tell it from history.
+                        guard let sentMs = Self.epochMs(fromISO8601: message.timestamp),
+                              sentMs > cutoffMs else {
+                            history += 1
+                            try? await storeEmail(record, status: "read")
+                            continue
+                        }
+                        recovered += 1
                     }
 
                     // Sender allowlist (v13). Gate inbound dispatch on
@@ -191,31 +252,24 @@ actor EmailHandler {
                     case .blocked:
                         logger.info("EmailHandler: dropped \(lastMessageId) — sender \(fromAddr) is blocked")
                         try? await storeEmail(record, status: "approval_rejected")
-                        knownEmailIds.insert(lastMessageId)
                         continue
                     case .pending:
                         try? await storeEmail(record, status: "pending_approval")
                         pendingApprovalByInbox[inbox.address, default: []].append(record)
-                        knownEmailIds.insert(lastMessageId)
                         continue
                     case .allowed:
                         break
                     }
 
                     newEmailsByInbox[inbox.address, default: []].append(record)
-                    knownEmailIds.insert(lastMessageId)
                 }
             } catch {
                 logger.error("EmailHandler poll error for \(inbox.address): \(error)")
             }
-        }
-
-        if !initialized {
-            initialized = true
-            logger.info("EmailHandler: initialized with \(knownEmailIds.count) known email(s) across \(currentInboxes.count) inbox(es)")
-            // Check for any pre-existing unread emails in the DB and dispatch them
-            await dispatchPendingUnreadEmails()
-            return
+            let listedForFirstTime = isFirstListing && backlogIds[inbox.address] != nil
+            if listedForFirstTime || recovered + history > 0 {
+                logger.info("EmailHandler: \(inbox.address) backlog — \(recovered) email(s) arrived while Sonata was not receiving, \(history) older one(s) stored as read")
+            }
         }
 
         // Every cycle: sweep any emails that got stuck as 'unread' — either
@@ -235,22 +289,7 @@ actor EmailHandler {
         // Dispatch each inbox's new emails as its own worker event
         for inbox in currentInboxes {
             guard let newEmails = newEmailsByInbox[inbox.address], !newEmails.isEmpty else { continue }
-            for email in newEmails {
-                try? await storeEmail(email, status: "unread")
-            }
-            // Pull out any [AFK-#<sessionId>] replies and route them via the
-            // channel before falling through to the normal dispatch flow.
-            let afterAFK = await routeAFKReplies(newEmails)
-            // Then pull out replies on threads a live session already owns —
-            // the case the subject tag misses (a thread whose tag was never
-            // typed, or was stripped by the user's mail client on reply).
-            let afterOwned = await routeOwnedThreadEmails(afterAFK)
-            // Then pull out [APPROVAL NEEDED] reply directives (APPROVE / REJECT
-            // / DELETE) which update contacts.autoAllowEmail/blockEmail and
-            // re-dispatch any pending_approval rows on APPROVE.
-            let afterApproval = await routeApprovalReplies(afterOwned)
-            if afterApproval.isEmpty { continue }
-            await processNewEmails(afterApproval, inbox: inbox)
+            await storeAndRoute(newEmails, inbox: inbox)
         }
 
         // Fire approval-request emails for senders quarantined this cycle.
@@ -260,6 +299,56 @@ actor EmailHandler {
             guard let inbox = currentInboxes.first(where: { $0.address == inboxAddress }) else { continue }
             await sendApprovalRequest(emails: pending, inbox: inbox)
         }
+    }
+
+    /// Store allowed emails as 'unread' and take them through routing to worker
+    /// dispatch. The one chain behind both the poll and the webhook path.
+    private func storeAndRoute(_ emails: [EmailRecord], inbox: InboxConfig) async {
+        let ids = emails.map(\.messageId)
+        routingIds.formUnion(ids)
+        defer { routingIds.subtract(ids) }
+
+        for email in emails {
+            try? await storeEmail(email, status: "unread")
+        }
+        // Pull out any [AFK-#<sessionId>] replies and route them via the
+        // channel before falling through to the normal dispatch flow.
+        let afterAFK = await routeAFKReplies(emails)
+        // Then pull out replies on threads a live session already owns —
+        // the case the subject tag misses (a thread whose tag was never
+        // typed, or was stripped by the user's mail client on reply).
+        let afterOwned = await routeOwnedThreadEmails(afterAFK)
+        // Then pull out [APPROVAL NEEDED] reply directives (APPROVE / REJECT
+        // / DELETE) which update contacts.autoAllowEmail/blockEmail and
+        // re-dispatch any pending_approval rows on APPROVE.
+        let afterApproval = await routeApprovalReplies(afterOwned)
+        guard !afterApproval.isEmpty else { return }
+        await processNewEmails(afterApproval, inbox: inbox)
+    }
+
+    // MARK: - Startup Backlog
+
+    /// Mail that was already waiting when Sonata came up counts as new only if
+    /// it is later than this. For an inbox that has stored mail before, that is
+    /// the last time it did so, less the overlap and capped at
+    /// `backlogMaxAgeMs`. An inbox that never has is a fresh install or newly
+    /// added: everything from before it was set up is history.
+    static func backlogCutoffMs(
+        lastStoredMs: Int64?, inboxCreatedAtMs: Int64, startedAtMs: Int64
+    ) -> Int64 {
+        guard let lastStoredMs else { return max(startedAtMs, inboxCreatedAtMs) }
+        return max(lastStoredMs - backlogOverlapMs, startedAtMs - backlogMaxAgeMs)
+    }
+
+    /// Epoch ms of a provider timestamp. AgentMail sends fractional seconds,
+    /// the IMAP provider doesn't.
+    static func epochMs(fromISO8601 timestamp: String?) -> Int64? {
+        guard let timestamp else { return nil }
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = withFraction.date(from: timestamp)
+                ?? ISO8601DateFormatter().date(from: timestamp) else { return nil }
+        return Int64(date.timeIntervalSince1970 * 1000)
     }
 
     // MARK: - Webhook Ingest
@@ -274,13 +363,13 @@ actor EmailHandler {
         // subject/timestamp a webhook rebuild produces can differ from what
         // the poll path stored, so re-dispatching here would slip past the
         // workerEvents idempotency key — skip outright instead.
-        if knownEmailIds.contains(record.messageId) { return }
+        // Claimed before the first await, so a poll or a second delivery that
+        // runs while this one is suspended sees it as taken.
+        guard knownEmailIds.insert(record.messageId).inserted else { return }
+        if (try? await isStored(messageId: record.messageId)) == true { return }
 
         // Skip messages this inbox sent itself, mirroring poll().
-        if record.from.contains(inbox.address) {
-            knownEmailIds.insert(record.messageId)
-            return
-        }
+        if record.from.contains(inbox.address) { return }
 
         // Sender allowlist — the webhook path must not become a bypass around
         // blocked or quarantined senders.
@@ -291,25 +380,16 @@ actor EmailHandler {
         case .blocked:
             logger.info("EmailHandler: webhook dropped \(record.messageId) — sender \(fromAddr) is blocked")
             try? await storeEmail(record, status: "approval_rejected")
-            knownEmailIds.insert(record.messageId)
             return
         case .pending:
             try? await storeEmail(record, status: "pending_approval")
-            knownEmailIds.insert(record.messageId)
             await sendApprovalRequest(emails: [record], inbox: inbox)
             return
         case .allowed:
             break
         }
 
-        knownEmailIds.insert(record.messageId)
-        try? await storeEmail(record, status: "unread")
-
-        let afterAFK = await routeAFKReplies([record])
-        let afterOwned = await routeOwnedThreadEmails(afterAFK)
-        let afterApproval = await routeApprovalReplies(afterOwned)
-        guard !afterApproval.isEmpty else { return }
-        await processNewEmails(afterApproval, inbox: inbox)
+        await storeAndRoute([record], inbox: inbox)
     }
 
     /// Record that the webhook path just delivered mail for `inbox`, quieting
@@ -682,6 +762,9 @@ actor EmailHandler {
                     """, arguments: ["%\(email)%", inbox])
             }
             if rows.isEmpty { return }
+            let ids = rows.map { $0["messageId"] as String }
+            routingIds.formUnion(ids)
+            defer { routingIds.subtract(ids) }
 
             // Mark them unread; they'll be picked up by dispatchPendingUnreadEmails
             // on the next poll cycle (avoids re-fetching from AgentMail).
@@ -785,6 +868,16 @@ actor EmailHandler {
         var toDispatch: [String: [EmailRecord]] = [:]  // keyed by inbox address
 
         for row in unreadRows {
+            // Safety check 0: is the poll or webhook chain handling it at this
+            // moment, or did it finish since the query above? An email pushed to
+            // a live session leaves no worker event for check 1 to find.
+            if routingIds.contains(row.messageId) { continue }
+            let stillUnread = (try? await dbPool.read { db in
+                try String.fetchOne(db, sql: "SELECT status FROM emails WHERE messageId = ?",
+                                    arguments: [row.messageId]) == "unread"
+            }) ?? false
+            guard stillUnread else { continue }
+
             // Safety check 1: is there already an undispatched-or-in-flight
             // worker event for this email?
             //
@@ -1002,7 +1095,7 @@ actor EmailHandler {
             let rows: [Row] = try dbPool.read { db -> [Row] in
                 try Row.fetchAll(db, sql: """
                     SELECT address, role, displayName, autoReply, dispatchTo, systemPrompt,
-                           provider, providerConfig
+                           provider, providerConfig, createdAt
                     FROM emailInboxes
                     WHERE enabled = 1
                     ORDER BY createdAt ASC
@@ -1019,7 +1112,8 @@ actor EmailHandler {
                     dispatchTo: row["dispatchTo"],
                     systemPrompt: row["systemPrompt"],
                     provider: (row["provider"] as String?) ?? "agentmail",
-                    providerConfig: row["providerConfig"]
+                    providerConfig: row["providerConfig"],
+                    createdAtMs: row["createdAt"]
                 )
             }
         } catch {
@@ -1038,6 +1132,29 @@ actor EmailHandler {
             logger.info("EmailHandler: seeded \(knownEmailIds.count) known email IDs from DB")
         } catch {
             logger.warning("EmailHandler: failed to seed known IDs: \(error)")
+        }
+    }
+
+    /// Record when each inbox last stored an email, for `backlogCutoffMs`.
+    private func loadLastStoredTimes() async {
+        do {
+            lastStoredBeforeStartMs = try await dbPool.read { db in
+                let rows = try Row.fetchAll(
+                    db, sql: "SELECT toAddr, MAX(receivedAt) AS lastStored FROM emails GROUP BY toAddr")
+                return Dictionary(uniqueKeysWithValues: rows.map {
+                    ($0["toAddr"] as String, $0["lastStored"] as Int64)
+                })
+            }
+        } catch {
+            logger.error("EmailHandler: couldn't read last-stored times — mail that arrived while Sonata was down will be stored as read: \(error)")
+        }
+    }
+
+    /// Whether this message already has a row in `emails`, whatever its status.
+    private func isStored(messageId: String) async throws -> Bool {
+        try await dbPool.read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM emails WHERE messageId = ?)",
+                              arguments: [messageId]) ?? false
         }
     }
 
@@ -1195,6 +1312,8 @@ struct InboxConfig: Sendable {
     let provider: String
     /// JSON connection config for non-AgentMail providers (host/ports + password ref).
     let providerConfig: String?
+    /// When the inbox was added to Sonata (epoch ms).
+    let createdAtMs: Int64
 
     init(
         address: String,
@@ -1204,7 +1323,8 @@ struct InboxConfig: Sendable {
         dispatchTo: String? = nil,
         systemPrompt: String? = nil,
         provider: String = "agentmail",
-        providerConfig: String? = nil
+        providerConfig: String? = nil,
+        createdAtMs: Int64 = 0
     ) {
         self.address = address
         self.role = role
@@ -1214,6 +1334,7 @@ struct InboxConfig: Sendable {
         self.systemPrompt = systemPrompt
         self.provider = provider
         self.providerConfig = providerConfig
+        self.createdAtMs = createdAtMs
     }
 }
 
