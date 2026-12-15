@@ -134,7 +134,21 @@ actor FriendRelay {
             // Skip already handled
             if handledMessages.contains(lastMessageId) { continue }
 
-            // On first run, seed without replying
+            // On first run, seed without replying. Deliberate, and it is NOT the
+            // restart bug EmailHandler had (fixed in ff92f55): this branch runs
+            // only when appState holds no saved "handled" list at all, i.e. a
+            // fresh install or a wiped table. loadHandledState() sets
+            // `initialized = true` whenever a saved list exists, so after a normal
+            // restart the first poll replies to mail that arrived while Sonata was
+            // down, exactly as it would have live (one reply per thread whose last
+            // message isn't the friend's own). Seeding protects the other case: a
+            // first-ever poll must not answer a friend's whole old backlog. A
+            // friend like Echo replies to ANY email, and the Sona side breaks that
+            // loop by not answering, so one reply per unhandled thread is the same
+            // exposure as steady state. Known gaps, not handled here: on that
+            // first-ever run a friend whose listing fails still gets its backlog
+            // answered on the next poll (`initialized` is global), and so does an
+            // AI contact added after startup.
             if !initialized {
                 handledMessages.insert(lastMessageId)
                 await saveHandledState()
@@ -397,7 +411,10 @@ actor FriendRelay {
                let data = value.data(using: .utf8),
                let ids = try? JSONSerialization.jsonObject(with: data) as? [String] {
                 handledMessages = Set(ids)
-                initialized = true // If we have persisted state, we're initialized
+                // A saved list means this is a restart, not a first run: skip
+                // seeding so mail that arrived while Sonata was down gets a reply.
+                // See the seeding branch in pollFriendInbox.
+                initialized = true
                 logger.info("FriendRelay: loaded \(handledMessages.count) handled message IDs from DB")
             }
         } catch {
@@ -408,7 +425,12 @@ actor FriendRelay {
     /// Persist handled message IDs to appState table.
     private func saveHandledState() async {
         do {
-            // Keep only the most recent 500 IDs to prevent unbounded growth
+            // Cap at 500 IDs to prevent unbounded growth. NOTE: this is not "the
+            // most recent 500": a Set has no order, so past 500 an arbitrary ID
+            // is dropped. After a restart, a dropped ID whose thread still shows
+            // in the 20-thread listing, with a last message not from the friend
+            // (a seeded backlog thread), would be answered. 155 IDs saved on
+            // 2026-12-15, so it can't happen yet.
             let idsToSave = Array(handledMessages.suffix(500))
             let data = try JSONSerialization.data(withJSONObject: idsToSave)
             let value = String(data: data, encoding: .utf8) ?? "[]"
