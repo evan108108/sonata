@@ -144,12 +144,13 @@ For every ticket referenced in the dispatch (single-ticket or bundle), transitio
 
 **Evenflow example:**
 ```bash
-curl -s -X POST -H "Authorization: Bearer $(mem_secret_get evenflow_apikey)" \
+EVK=$(curl -sf http://localhost:3211/api/secrets/evenflow_apikey | jq -r .value)   # MCP: mem_secret_get; the mem CLI only lists names
+curl -s -X POST -H "Authorization: Bearer $EVK" \
   -H "Content-Type: application/json" \
   -d '{"column_id":"<in-progress-column-id>"}' \
-  "https://evenflow.work/api/v0/issues/EFB-XX/transition"
+  "https://evenflow.work/api/v0/issue/EFB-XX/transition"
 ```
-For evan-s-flow-board the in-progress column id is `c837238b-5558-4b3d-916a-4a423426aa28` (cached 2026-08-03; find others via `curl /boards/<slug>` → parse `columns[].id where category='in_progress'`).
+For evan-s-flow-board the in-progress column id is `c837238b-5558-4b3d-916a-4a423426aa28` (verified 2026-12-15; find others via `curl /board/<slug>` → parse `columns[].id where category='in_progress'`).
 
 **Linear:** use `mcp__linear-mcp__save_issue` with the In Progress state id for the team.
 
@@ -215,7 +216,7 @@ Tell the user: the event id, task number, brief path, checkpoint id, and (once t
 - **NEVER dispatch without a brief.** A one-line DM prompt is not a brief. See step 3.
 - **NEVER approve a worker's "should I file this as a follow-up ticket?" without a hard justification.** Default answer is NO — bug is a bug, fix it in the same PR. Evan's law is a HARD rule, not a suggestion. If you approve a split, the burden is on you to justify why it's not a bug/cleanup (e.g. "genuinely-new feature", "truly-orthogonal subsystem", "would require a design decision the ticket's scope doesn't cover").
 - **NEVER write "file X as follow-up ticket" language in a brief.** Bug findings must be worded as "fix inline; note in PR body."
-- **When a ticket tracker applies: NEVER dispatch without transitioning the tracked ticket(s) to In Progress in the same tool-batch.** Leaving tickets in Todo while workers are actively coding creates invisible work — the user has raised this repeatedly. If the ticket lives on evenflow, hit `/api/v0/issues/EFB-XX/transition` with the in-progress column id as part of the dispatch. If it's Linear, the equivalent `save_issue` call fires in the same batch. See step 7. This applies ONLY when a tracker exists — untracked scratch work has nothing to transition, and that's a legitimate case, not a violation.
+- **When a ticket tracker applies: NEVER dispatch without transitioning the tracked ticket(s) to In Progress in the same tool-batch.** Leaving tickets in Todo while workers are actively coding creates invisible work — the user has raised this repeatedly. If the ticket lives on evenflow, hit `/api/v0/issue/EFB-XX/transition` with the in-progress column id as part of the dispatch. If it's Linear, the equivalent `save_issue` call fires in the same batch. See step 7. This applies ONLY when a tracker exists — untracked scratch work has nothing to transition, and that's a legitimate case, not a violation.
 
 ## What if the worker DMs the user directly, bypassing you?
 

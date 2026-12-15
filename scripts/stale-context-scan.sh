@@ -61,8 +61,10 @@ list_files() {
     [ -f "$f" ] && printf '%s\n' "$f"
   done
   # Any depth (synced skills nest one level down); skip dot-dirs like .staging.
+  # -L: an installed skill can be a symlinked dir (~/.claude/skills/memory ->
+  # ~/memory/claude/skills/memory); plain find skipped it (12/15 claim audit).
   if [ -d "$SKILLS_DIR" ]; then
-    find "$SKILLS_DIR" -type f -name SKILL.md | grep -v -- '/skills/.*/\.' | sort
+    find -L "$SKILLS_DIR" -type f -name SKILL.md | grep -v -- '/skills/.*/\.' | sort
   fi
   if [ -d "$BUNDLED_SKILLS_SRC" ]; then
     find "$BUNDLED_SKILLS_SRC" -mindepth 2 -maxdepth 2 -type f -name SKILL.md | sort

@@ -81,7 +81,7 @@ Land the following in Sonata memory:
 
 Ask the user (once, batched):
 1. **File action items as tasks?** Iterate action items, offer `mem_task_create` per owner. Some action items (small pings) are memory-only, others (multi-day deliverables) become tasks.
-2. **Index the full transcript as a doc?** `mem_doc_index` the transcript file so `mem_doc_search` picks it up. Recommended for stand-ups and longer meetings; skip for very short syncs.
+2. **Index the full transcript as a doc?** `doc_index` the transcript file (title, path, content, docType, source) so `mem_doc_search` picks it up. Recommended for stand-ups and longer meetings; skip for very short syncs.
 3. **Report summary.** Print the count of each item type (meeting entity, N decisions, M action items, K quotes) and the meeting-entity id so the user can `mem_expand` from it later.
 
 ## Naming conventions

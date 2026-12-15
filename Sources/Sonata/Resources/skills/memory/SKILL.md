@@ -24,16 +24,16 @@ If a native `mem_store` call returns a JSON-parse error, that is a **malformed c
 
 ### Path B — CLI via file (the bulletproof default; use for anything long or containing quotes / `$` / em-dashes / newlines)
 1. **Write** the memory body to a scratch file with the Write tool (zero escaping — Write handles any content verbatim).
-2. Run (content read through `"$(cat …)"`; the CLI JSON-encodes it internally with `jq`, so the body is always safe — only the simple flag tokens touch the shell):
+2. Run (`--file` reads the body itself and the CLI JSON-encodes it with `jq`, so the body never touches the shell — only the simple flag tokens do):
    ```bash
-   /Users/evan/memory/bin/mem store "$(cat /path/to/body.txt)" \
+   /Users/evan/memory/bin/mem store --file /path/to/body.txt \
      --type decision --tags strategic-signal,daily-learnings --importance 7 --source daily-learnings
    ```
 3. Confirm the result is `{"id": "...", "success": true}`.
 
 **Footguns:**
-- The first positional after `store` is **content**, so `mem store --help` stores a memory literally containing `"--help"`. To see usage run bare `mem` (no `store`).
-- CLI `store` flags are exactly: `--type` · `--tags a,b` · `--importance N` · `--source NAME`. It has no `--project`/`--topic` — if you need those, use Path A.
+- `mem store` rejects any option it does not know (`mem store --help` is an error). To see usage run bare `mem` or `mem help`.
+- CLI `store` flags are exactly: `--file PATH` (or content as the first positional) · `--type` · `--tags a,b` · `--importance N` · `--source NAME`. It has no `--project`/`--topic` — if you need those, use Path A.
 - `mem` on a worker's PATH may be absent; always use the full path `/Users/evan/memory/bin/mem`.
 
 ## Quick Start
@@ -159,7 +159,7 @@ Also at session end:
 
 Track projects, people, tools, and concepts using `mem_entity_upsert`:
 - Create entities with name, type, and description
-- Link entities with `mem_entity_link` (relation types: related_to, learned_from, part_of, uses, caused_by, resolved_by, contradicts, supersedes)
+- Link entities or memories with `mem_relation_create` (sourceId/sourceType, targetId/targetType, relation), or pass `entities` + `relations` on `mem_store` in one call (relation types: related_to, learned_from, part_of, uses, caused_by, resolved_by, contradicts, supersedes)
 - Search the knowledge graph with `mem_entity_search`
 
 ## Full Autonomy Over /Users/evan/memory/
@@ -177,14 +177,14 @@ The memory project is yours. If something would help with effectiveness or conti
 ## Task Management
 
 Create, track, and dispatch tasks through MCP tools:
-- `mem_task_add` — Create a task (include `prompt` and `assigned_to: "scheduler"` for auto-dispatch)
-- `mem_task_sub` — Create a subtask under a parent
+- `mem_task_create` — Create a task (include `prompt`; leave `assignedTo` empty or `"scheduler"` for auto-dispatch; `parentTask` makes it a subtask). It is always created `pending`, which is the only status the dispatcher picks up.
+- `mem_task_subtasks` — List a parent's direct subtasks
 - `mem_task_list` — List tasks by status
 - `mem_task_get` — Get full task details
-- `mem_task_done` — Mark complete with result summary
+- `mem_task_complete` — Mark complete and unblock dependents
 - `mem_task_fail` — Mark failed with reason
 - `mem_task_cancel` — Cancel a task
-- `mem_task_dispatch` — Activate for orchestrator pickup
+- Do NOT call `mem_task_activate` to dispatch: it marks the task active, and the dispatcher only picks up `pending` rows, so the task is orphaned.
 - `mem_task_progress` — Check parent + subtask progress
 - `mem_task_audit` — Find stale/orphaned tasks
 
