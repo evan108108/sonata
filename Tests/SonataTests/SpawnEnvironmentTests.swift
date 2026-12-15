@@ -84,4 +84,61 @@ final class SpawnEnvironmentTests: XCTestCase {
         XCTAssertEqual(SpawnEnvironment.mergedPath(home: "/Users/x", currentPath: full), full)
         XCTAssertEqual(SpawnEnvironment.mergedPath(home: "/Users/x", currentPath: nil), full)
     }
+
+    // MARK: claude-code disk-cache flags
+    //
+    // Paired with the nightly seed in claude/patches/nightly-update.sh. Without
+    // these env vars, claude-code refreshes cachedFeatureFlags/cachedGrowthBookFeatures
+    // from GrowthBook on every start and wipes the forced tengu_harbor values —
+    // channels then depend on Anthropic's server flag staying ON.
+
+    func testWorkerEnvironmentCarriesClaudeCodeDiskCacheFlags() {
+        let env = WorkerCoordinator.buildEnvironment(workerId: "worker-spawnenv-test")
+        XCTAssertEqual(value("DISABLE_TELEMETRY", in: env), "1")
+        XCTAssertEqual(value("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", in: env), "1")
+    }
+
+    @MainActor
+    func testInteractiveSessionEnvironmentCarriesClaudeCodeDiskCacheFlags() {
+        let env = InteractiveSessionTab.buildEnvironment(sessionId: "session-spawnenv-test")
+        XCTAssertEqual(value("DISABLE_TELEMETRY", in: env), "1")
+        XCTAssertEqual(value("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", in: env), "1")
+    }
+
+    func testSchedulerJobCarriesClaudeCodeDiskCacheFlags() async throws {
+        let base = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": NSHomeDirectory(),
+            "SONATA_SPAWN_ENV_MARKER": "m1",
+        ]
+        let output = try await SchedulerActor.runShellCommand(
+            #"print -r -- "$SONATA_SPAWN_ENV_MARKER|$DISABLE_TELEMETRY|$CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF""#,
+            baseEnvironment: base
+        )
+        let parts = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertEqual(parts.count, 3, "output: \(output)")
+        XCTAssertEqual(parts[0], "m1", "job env was not built from baseEnvironment")
+        XCTAssertEqual(parts[1], "1", "DISABLE_TELEMETRY not set in scheduler job env")
+        XCTAssertEqual(parts[2], "1", "CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF not set in scheduler job env")
+    }
+
+    /// Protects against a shared-HOME policy drift: if these keys ever stop
+    /// being forced, update `claude/patches/nightly-update.sh` in lockstep.
+    func testPathAndShellEntriesAppendClaudeCodeDiskCacheFlags() {
+        let entries = SpawnEnvironment.pathAndShellEntries(home: "/Users/x", environment: [:])
+        XCTAssertEqual(value("DISABLE_TELEMETRY", in: entries), "1")
+        XCTAssertEqual(value("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", in: entries), "1")
+    }
+
+    func testProcessEnvironmentForcesDiskCacheFlagsEvenIfBaseHasOthers() {
+        let base: [String: String] = [
+            "HOME": "/Users/x",
+            "DISABLE_TELEMETRY": "0",
+            "CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF": "0",
+        ]
+        let env = SpawnEnvironment.processEnvironment(base: base)
+        XCTAssertEqual(env["DISABLE_TELEMETRY"], "1", "base must not win over the forced value")
+        XCTAssertEqual(env["CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF"], "1")
+    }
 }

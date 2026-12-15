@@ -53,20 +53,38 @@ enum SpawnEnvironment {
         return defaultShell
     }
 
-    /// `PATH=` and `SHELL=` entries for a terminal-style `[String]` env.
+    /// Env vars that make claude-code trust its on-disk flag cache
+    /// (`~/.claude.json`'s `cachedFeatureFlags` + `cachedGrowthBookFeatures`)
+    /// instead of refreshing from GrowthBook on every start. Paired with the
+    /// nightly seed merge in `claude/patches/nightly-update.sh`, which forces
+    /// `tengu_harbor` + `tengu_harbor_permissions` to true in that cache.
+    /// Without these, claude-code overwrites the forced flags on startup, and
+    /// channels — Sonata's DM/task/AFK/worker transport — go dark the moment
+    /// Anthropic's server flag flips off.
+    static let claudeCodeDiskCacheFlags: [String: String] = [
+        "DISABLE_TELEMETRY": "1",
+        "CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF": "1",
+    ]
+
+    /// `PATH=` and `SHELL=` entries for a terminal-style `[String]` env, plus
+    /// the claude-code disk-cache flags so channels survive a server-side flag flip.
     static func pathAndShellEntries(
         home: String,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String] {
-        [
+        var entries = [
             "PATH=\(mergedPath(home: home, currentPath: environment["PATH"]))",
             "SHELL=\(shell(from: environment))",
         ]
+        for key in claudeCodeDiskCacheFlags.keys.sorted() {
+            entries.append("\(key)=\(claudeCodeDiskCacheFlags[key]!)")
+        }
+        return entries
     }
 
     /// Full environment for a `Process` (scheduler shell jobs): the base
-    /// environment with PATH merged and SHELL filled in. Everything else in
-    /// `base` passes through unchanged.
+    /// environment with PATH merged, SHELL filled in, and claude-code disk-cache
+    /// flags forced. Everything else in `base` passes through unchanged.
     static func processEnvironment(
         base: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
@@ -74,6 +92,9 @@ enum SpawnEnvironment {
         let home = base["HOME"] ?? NSHomeDirectory()
         env["PATH"] = mergedPath(home: home, currentPath: base["PATH"])
         env["SHELL"] = shell(from: base)
+        for (key, value) in claudeCodeDiskCacheFlags {
+            env[key] = value
+        }
         return env
     }
 }
