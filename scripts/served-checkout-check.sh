@@ -23,16 +23,29 @@
 #   ARMED-BRANCH     branch != main: a restart ships unmerged code
 #   PENDING-RESTART  HEAD moved since the process started: the running code
 #                    is not what the checkout holds
-#   DIRTY            tracked files edited: a restart ships uncommitted code
+#   OK-SKILLS-ONLY   HEAD moved, but every path changed since the start sha is
+#                    under skills/ and equals its installed copy: a restart
+#                    changes nothing that runs. Not flagged (exit 0). Only for
+#                    services in SKILLS_ONLY_SERVICES.
+#   DIRTY           tracked files edited: a restart ships uncommitted code
 #   BEHIND-ORIGIN    origin/main has commits the checkout lacks: merged, but
 #                    neither live nor loaded by a restart
 #   NOT-CHECKOUT     code source isn't a git checkout (an installed build);
 #                    informational, never flagged
 #   DOWN             nothing listening on the port; informational
 #
-# Self-test: three fixture repos with known answers (on main = OK, a branch =
-# ARMED-BRANCH, a commit after start = PENDING-RESTART) run through the same
-# probe. Its CONTROL lines prove the lookup can say both OK and a flag.
+# Why OK-SKILLS-ONLY: the prStar restarts of 12/08, 12/10, 12/13, 12/15 and
+# 12/16 were all for commits that touched only skills/** prompt files. The
+# server reads none of them, and the installed copies agents read already
+# matched, so each restart changed nothing that runs. Each still cost a worker
+# task, three pre-restart checks and a wait for in-flight reviews; 12/10 was a
+# double restart (memories 72e9aac0, cf5feffe, 8f643ded, 0a40edea, feb721c2).
+#
+# Self-test: five fixtures with known answers (on main = OK, a branch =
+# ARMED-BRANCH, a non-skills commit after start = PENDING-RESTART, a skills/
+# commit whose installed copy matches = OK-SKILLS-ONLY, the same commit with a
+# differing installed copy = PENDING-RESTART) run through the same probe. Its
+# CONTROL lines prove the lookup can say both OK and a flag.
 #
 # Exit: 0 all OK, 1 at least one service flagged, 2 self-test failed (the
 # watcher is broken; don't trust the service lines).
@@ -49,13 +62,49 @@ export LC_ALL=C
 SERVICES="${SERVED_CHECKOUT_SERVICES:-prstar:4100 eyebrowse:7890 sonata-studio:4200 lead-tracker:4110}"
 MAIN_BRANCH=main
 
+# The plugin skill install mapping, "<checkout dir>=<installed dir>": a file at
+# <checkout>/skills/<slug>/<rest> is installed at ~/.claude/skills/<slug>/<rest>.
+# Source: PluginManager.installPluginSkills copies <pluginDir>/skills/<slug> to
+# ~/.claude/skills/<slug> for each slug the manifest's "skills" array declares.
+# Agents read that copy (the prstar skills name $HOME/.claude/skills paths).
+# ~/.sonata/plugins/prstar/skills holds another copy until the next plugin
+# install, but nothing reads it (grep of Sonata Sources/scripts and prstar
+# src/skills, 12/16), so it isn't compared.
+SKILLS_INSTALL_MAP="skills=$HOME/.claude/skills"
+# Services whose server reads no file under skills/ (prstar: grep of src, 12/13
+# and 12/16; it reads prstar.plugin.json from its root). Only these can read
+# OK-SKILLS-ONLY.
+SKILLS_ONLY_SERVICES="prstar"
+
 flagged=0
 
-# probe <name> <start_epoch> <start_label> <repo> [label-prefix]
-# Prints one line; returns 0 OK, 1 flagged.
+# skills_only_installed <repo> <from_sha> <installed_dir>: true when every path
+# changed in <from_sha>..HEAD is under the checkout's skills dir and equals its
+# installed copy (a file deleted in the checkout must be absent there too). An
+# empty diff is not skills-only.
+skills_only_installed() {
+    local repo="$1" from="$2" installed="$3" src_dir paths path rest
+    src_dir="${SKILLS_INSTALL_MAP%%=*}"
+    paths="$(git -C "$repo" diff --name-only "$from" HEAD 2>/dev/null)" || return 1
+    [ -n "$paths" ] || return 1
+    while IFS= read -r path; do
+        case "$path" in "$src_dir"/*) ;; *) return 1 ;; esac
+        rest="${path#"$src_dir"/}"
+        if [ -e "$repo/$path" ]; then
+            cmp -s "$repo/$path" "$installed/$rest" || return 1
+        else
+            [ ! -e "$installed/$rest" ] || return 1
+        fi
+    done <<< "$paths"
+}
+
+# probe <name> <start_epoch> <start_label> <repo> [label-prefix] [installed-skills-dir]
+# Prints one line; returns 0 OK, 1 flagged. With an installed-skills-dir, a
+# PENDING-RESTART whose moved paths are all installed skills reads
+# OK-SKILLS-ONLY instead; without one, the skills-only check is off.
 probe() {
-    local name="$1" start="$2" start_label="$3" repo="$4" prefix="${5:-}"
-    local branch head origin dirty at_start moved since behind flags="" warn
+    local name="$1" start="$2" start_label="$3" repo="$4" prefix="${5:-}" installed="${6:-}"
+    local branch head origin dirty at_start moved since behind flags="" warn ok_state=OK
     branch="$(git -C "$repo" branch --show-current 2>/dev/null)"
     [ -n "$branch" ] || branch="(detached)"
     head="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null)"
@@ -87,20 +136,36 @@ probe() {
     [ "$dirty" = "0" ] || flags="$flags DIRTY($dirty)"
     [ "$behind" = "0" ] || flags="$flags BEHIND-ORIGIN($behind)"
 
+    # A move whose start sha is known and whose paths are all skills/ files
+    # matching their installed copies changes nothing a restart would load.
+    case "$flags" in
+        *" PENDING-RESTART"*)
+            if [ -n "$installed" ] && [ "$at_start" != "?" ] \
+                && skills_only_installed "$repo" "$at_start" "$installed"; then
+                flags="${flags/ PENDING-RESTART/}"
+                moved="$moved (skills/ only, installed copies match)"
+                ok_state=OK-SKILLS-ONLY
+            fi
+            ;;
+    esac
+
     flags="${flags# }"
     printf '%s%s: %s | started %s | %s@%s (at start %s) | origin/main %s | moved-since-start %s, log-since %s\n' \
-        "$prefix" "${flags:-OK}" "$name" "$start_label" "$branch" "$head" "$at_start" "$origin" "$moved" "$since"
+        "$prefix" "${flags:-$ok_state}" "$name" "$start_label" "$branch" "$head" "$at_start" "$origin" "$moved" "$since"
     [ -z "$flags" ]
 }
 
 # ---- self-test on fixtures with known answers ----
 selftest() {
-    local d now t0 t1 t2 pass=0 total=3 out
+    local d now t0 t1 t2 t3 t4 pass=0 total=5 out inst
     d="$(mktemp -d /tmp/served-checkout-selftest.XXXXXX)" || return 2
     # selftest runs in $(...), so EXIT is the subshell's exit
     # shellcheck disable=SC2064
     trap "rm -rf '${d:?}'" EXIT
-    now="$(date +%s)"; t0=$((now - 300)); t1=$((now - 200)); t2=$((now - 100))
+    now="$(date +%s)"
+    t0=$((now - 500)); t1=$((now - 400)); t2=$((now - 300)); t3=$((now - 200)); t4=$((now - 100))
+    # The fixtures' "installed" skills dir, standing in for ~/.claude/skills.
+    inst="$d/installed"; mkdir -p "$inst"
     g() { git -C "$d/repo" -c user.name=selftest -c user.email=selftest@invalid "$@"; }
     git init -q -b "$MAIN_BRANCH" "$d/repo" || return 2
     GIT_COMMITTER_DATE="@$t0 +0000" GIT_AUTHOR_DATE="@$t0 +0000" g commit -q --allow-empty -m one || return 2
@@ -116,14 +181,34 @@ selftest() {
     case "$out" in *PENDING-RESTART*) ;; *ARMED-BRANCH*) pass=$((pass + 1)) ;; esac
     GIT_COMMITTER_DATE="@$t0 +0000" g checkout -q "$MAIN_BRANCH"
 
-    # 3. a commit landed after the start -> PENDING-RESTART (and, since the
-    #    fixture's origin/main stays put, nothing BEHIND-ORIGIN)
-    GIT_COMMITTER_DATE="@$t2 +0000" GIT_AUTHOR_DATE="@$t2 +0000" g commit -q --allow-empty -m two
+    # 3. a commit outside skills/ landed after the start -> PENDING-RESTART
+    #    (and, since the fixture's origin/main stays put, nothing
+    #    BEHIND-ORIGIN). The installed dir is passed, so this also proves a
+    #    non-skills path keeps the flag.
+    mkdir -p "$d/repo/src"; echo 'code' > "$d/repo/src/a.js"; g add src/a.js
+    GIT_COMMITTER_DATE="@$t2 +0000" GIT_AUTHOR_DATE="@$t2 +0000" g commit -q -m two
     g update-ref "refs/remotes/origin/$MAIN_BRANCH" HEAD
-    out="$(probe ctl-moved "$t1" "fixture" "$d/repo" "CONTROL ")"
-    case "$out" in *ARMED-BRANCH*) ;; *PENDING-RESTART*) pass=$((pass + 1)) ;; esac
+    out="$(probe ctl-moved "$t1" "fixture" "$d/repo" "CONTROL " "$inst")"
+    case "$out" in *ARMED-BRANCH*|*OK-SKILLS-ONLY*) ;; *PENDING-RESTART*) pass=$((pass + 1)) ;; esac
+    printf '%s\n' "$out"
 
-    echo "self-test $pass/$total (on-main=OK, branch=ARMED-BRANCH, commit-after-start=PENDING-RESTART)"
+    # 4. a commit after a later start touching only skills/x.md, and the
+    #    installed copy matches -> OK-SKILLS-ONLY, exit 0
+    mkdir -p "$d/repo/skills"; echo 'prompt v2' > "$d/repo/skills/x.md"; g add skills/x.md
+    GIT_COMMITTER_DATE="@$t4 +0000" GIT_AUTHOR_DATE="@$t4 +0000" g commit -q -m three
+    g update-ref "refs/remotes/origin/$MAIN_BRANCH" HEAD
+    cp "$d/repo/skills/x.md" "$inst/x.md"
+    out="$(probe ctl-skills-match "$t3" "fixture" "$d/repo" "CONTROL " "$inst")" \
+        && case "$out" in "CONTROL OK-SKILLS-ONLY: "*) pass=$((pass + 1)) ;; esac
+    printf '%s\n' "$out"
+
+    # 5. the same commit with a differing installed copy -> PENDING-RESTART
+    echo 'prompt v1' > "$inst/x.md"
+    out="$(probe ctl-skills-differ "$t3" "fixture" "$d/repo" "CONTROL " "$inst")"
+    case "$out" in "CONTROL PENDING-RESTART: "*) pass=$((pass + 1)) ;; esac
+    printf '%s\n' "$out"
+
+    echo "self-test $pass/$total (on-main=OK, branch=ARMED-BRANCH, commit-after-start=PENDING-RESTART, skills-only-matching=OK-SKILLS-ONLY, skills-only-differing=PENDING-RESTART)"
     [ "$pass" -eq "$total" ]
 }
 
@@ -172,7 +257,9 @@ for entry in $SERVICES; do
         NOT:*) echo "NOT-CHECKOUT: $name | started $label | runs ${src#NOT:} (not in a git checkout)"; continue ;;
     esac
     git -C "$src" fetch -q origin "$MAIN_BRANCH" 2>/dev/null || echo "WARN: $name | fetch origin failed; origin/main may be stale"
-    probe "$name" "$start" "$label" "$src" || flagged=1
+    installed=""
+    case " $SKILLS_ONLY_SERVICES " in *" $name "*) installed="${SKILLS_INSTALL_MAP#*=}" ;; esac
+    probe "$name" "$start" "$label" "$src" "" "$installed" || flagged=1
 done
 
 [ "$st" -eq 0 ] || exit 2

@@ -15,7 +15,9 @@
 #    one line per service that runs straight from a git checkout (prStar :4100,
 #    eyebrowse :7890; studio and lead-tracker read NOT-CHECKOUT) and flags
 #    ARMED-BRANCH / PENDING-RESTART / DIRTY / BEHIND-ORIGIN. When any service is
-#    flagged it files "Served checkout flagged: <service (flags)>".
+#    flagged it files "Served checkout flagged: <service (flags)>". A prStar
+#    move that touched only skills/ files matching their installed copies
+#    reads OK-SKILLS-ONLY: not flagged, no task (a restart would change nothing).
 #    Why: from 11/24 to 11/27 the prStar checkout sat on unmerged PR #11's
 #    branch, armed for the next restart, and only a manual check found it
 #    (memory d70cc811). Its output goes last so the scheduler's tail keeps it.
@@ -132,7 +134,7 @@ served_check() {
 
     # Flagged lines look like "ARMED-BRANCH DIRTY(2): prstar | started ...".
     names="$(printf '%s\n' "$out" \
-        | /usr/bin/grep -vE '^(OK|NOT-CHECKOUT|DOWN|WARN|CONTROL[^:]*|self-test[^:]*):' \
+        | /usr/bin/grep -vE '^(OK|OK-SKILLS-ONLY|NOT-CHECKOUT|DOWN|WARN|CONTROL[^:]*|self-test[^:]*):' \
         | /usr/bin/sed -n 's/^\([A-Z][A-Z0-9() -]*\): \([^ |]*\) |.*/\2 (\1)/p' \
         | /usr/bin/paste -sd, - | /usr/bin/sed 's/,/, /g')"
     if [ -z "$names" ]; then
