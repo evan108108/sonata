@@ -1551,5 +1551,42 @@ extension DatabaseMigrator {
         registerMigration("v46_worker_cli_version") { db in
             do { try db.execute(sql: "ALTER TABLE workers ADD COLUMN cliVersion TEXT") } catch { /* column exists */ }
         }
+
+        // v47: when a worker entered 'draining' (unix ms), NULL otherwise. Read by
+        // HealthMonitor.cycleLongDrainingWorkers, which cycles a slot left
+        // draining with no event (12/16: five drained workers sat for ~20h with
+        // fresh heartbeats until a human ran worker_cycle). Triggers keep it, not
+        // the writers: 'draining' is set by worker_drain, worker_set_status,
+        // worker_cycle's requeue, reclaimStrandedEvents and WorkerManager's drain
+        // POSTs, and a column each writer must remember to stamp is the next
+        // strand. The triggers fire only on a status CHANGE, so re-draining a
+        // draining row (heartbeats preserve it) keeps the original time.
+        registerMigration("v47_worker_draining_since") { db in
+            do { try db.execute(sql: "ALTER TABLE workers ADD COLUMN drainingSince INTEGER") } catch { /* column exists */ }
+            let nowMsSQL = "CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)"
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS workers_draining_since_on_update
+                AFTER UPDATE OF status ON workers
+                WHEN NEW.status IS NOT OLD.status
+                BEGIN
+                    UPDATE workers
+                    SET drainingSince = CASE WHEN NEW.status = 'draining' THEN \(nowMsSQL) ELSE NULL END
+                    WHERE rowid = NEW.rowid;
+                END
+            """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS workers_draining_since_on_insert
+                AFTER INSERT ON workers
+                WHEN NEW.status = 'draining' AND NEW.drainingSince IS NULL
+                BEGIN
+                    UPDATE workers SET drainingSince = \(nowMsSQL) WHERE rowid = NEW.rowid;
+                END
+            """)
+            // Rows already draining start their clock at the migration.
+            try db.execute(sql: """
+                UPDATE workers SET drainingSince = \(nowMsSQL)
+                WHERE status = 'draining' AND drainingSince IS NULL
+            """)
+        }
     }
 }

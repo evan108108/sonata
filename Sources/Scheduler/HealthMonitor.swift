@@ -197,6 +197,16 @@ actor HealthMonitor {
     private let sonarDMTtl: TimeInterval = 30 * 60
     /// Don't re-nudge the same worker more often than this.
     private let workerNudgeCooldown: TimeInterval = 5 * 60    // 5 min
+    /// How long a pool worker may sit 'draining' with no event before
+    /// `cycleLongDrainingWorkers` hands it to the cycler. A cycle's own drain
+    /// lasts at most spawnTimeout (≤300s) + sigtermGrace (≤60s) before the row
+    /// is unregistered, so 10 min never catches a cycle in progress.
+    static let drainingCycleThreshold: TimeInterval = 10 * 60
+    /// Don't ask the cycler about the same draining worker more often than this.
+    /// A cycle the pool skips (already retiring, mid-restart) would otherwise
+    /// log every 60s monitor tick.
+    static let drainingCycleCooldown: TimeInterval = 10 * 60
+    private var drainingCycleRequestedAt: [String: Date] = [:]
 
     /// In-memory dedup for nudges: workerId → last nudge timestamp. Reset on
     /// process restart, which is intentional — a fresh boot wants to re-evaluate
@@ -641,6 +651,14 @@ actor HealthMonitor {
             // cycle instead of waiting for the 30/75-min supervisor pass.
             step("reclaimStrandedEvents")
             await reclaimStrandedEvents()
+
+            // Cycle pool workers left 'draining' with no event. Heartbeats
+            // preserve draining and the stale sweep only deletes draining rows
+            // whose heartbeat stopped, so a drain nobody follows with a cycle
+            // (a hand-run worker_drain, a cycle that died midway) holds the
+            // slot until a human runs worker_cycle (12/16: five for ~20h).
+            step("cycleLongDrainingWorkers")
+            await cycleLongDrainingWorkers()
 
             // Free 'idle' workers still holding a dead event (terminal or
             // missing). The claim refuses any worker with a currentEventId, so
@@ -1565,23 +1583,35 @@ actor HealthMonitor {
     /// is never reclaimed here. Recovering a false negative costs a supervisor
     /// pass; a false positive costs duplicated work.
     ///
-    /// Recovery: re-enqueue the event to 'pending' for another worker and reset
-    /// the worker to idle, so the slot self-heals within one monitor cycle
-    /// instead of waiting for the 30/75-min supervisor pass. Safe against
-    /// double-processing: nobody was working the event, and a later stale
-    /// completion from the original worker is rejected by the complete/fail
-    /// owner-guard.
+    /// Recovery: re-enqueue the event to 'pending' for another worker, add the
+    /// stranded workerId to its `exclude_session_ids` (DispatchExclusion), and
+    /// leave a pool worker 'draining', then hand it to `cycleStuckWorkers` for
+    /// a respawn under the same label. Safe against double-processing: nobody
+    /// was working the event, and a later stale completion from the original
+    /// worker is rejected by the complete/fail owner-guard.
+    ///
+    /// Until 12/16 this set the worker to 'idle'. That is the session that
+    /// never saw its push, and its bridge keeps heartbeating, so the
+    /// dispatcher handed the same event straight back to it: e9e1c6fa and
+    /// 9199f340 bounced between two deaf sessions every 5 minutes from 08:45
+    /// local while five other workers sat drained (and 56bf675b went to one
+    /// session four times on 12/15). The exclusion keys on workerId, which a
+    /// respawn replaces, so the fresh session in the same slot may take the
+    /// event. Non-pool rows (anything outside `poolSlotSQLPredicate`, such as
+    /// a coordinator session) are never cycled: they go back to 'idle' as
+    /// before, with the exclusion still keeping this event off them.
     private func reclaimStrandedEvents() async {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let aliveSinceMs = nowMs - Int64(workerHeartbeatFreshness * 1000)
         let stuckBeforeMs = nowMs - Int64(workerStuckThreshold * 1000)
 
-        struct Stranded { let workerId: String; let eventId: String }
+        struct Stranded { let workerId: String; let eventId: String; let isPool: Bool }
         let stranded: [Stranded]
         do {
             stranded = try await dbPool.read { db in
                 try Row.fetchAll(db, sql: """
-                    SELECT w.workerId AS workerId, w.currentEventId AS eventId
+                    SELECT w.workerId AS workerId, w.currentEventId AS eventId,
+                           (\(poolSlotSQLPredicate)) AS isPool
                     FROM workers w
                     JOIN workerEvents e ON e.id = w.currentEventId
                     WHERE w.status = 'busy'
@@ -1594,7 +1624,8 @@ actor HealthMonitor {
                     .compactMap { row -> Stranded? in
                         guard let wid = row["workerId"] as? String,
                               let eid = row["eventId"] as? String else { return nil }
-                        return Stranded(workerId: wid, eventId: eid)
+                        let isPool: Bool = row["isPool"] ?? false
+                        return Stranded(workerId: wid, eventId: eid, isPool: isPool)
                     }
             }
         } catch {
@@ -1604,31 +1635,131 @@ actor HealthMonitor {
 
         guard !stranded.isEmpty else { return }
 
+        var toCycle: [String] = []
         for s in stranded {
             do {
-                try await dbPool.write { db in
-                    // Re-enqueue the stranded event for another worker.
+                let freed: Bool = try await dbPool.write { db in
+                    // Re-enqueue the stranded event for another worker, and
+                    // exclude this worker from it. Appended only to a JSON
+                    // object payload whose list is absent or an array, and
+                    // only once.
                     try db.execute(sql: """
-                        UPDATE workerEvents SET status = 'pending', assignedTo = NULL
+                        UPDATE workerEvents SET status = 'pending', assignedTo = NULL,
+                            payload = CASE
+                                WHEN json_valid(payload)
+                                 AND json_type(payload) = 'object'
+                                 AND COALESCE(json_type(payload, '$.\(DispatchExclusion.eventPayloadKey)'), 'array') = 'array'
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM json_each(payload, '$.\(DispatchExclusion.eventPayloadKey)') x
+                                     WHERE x.value = ?)
+                                THEN json_set(payload, '$.\(DispatchExclusion.eventPayloadKey)',
+                                    json_insert(COALESCE(json_extract(payload, '$.\(DispatchExclusion.eventPayloadKey)'), '[]'),
+                                                '$[#]', ?))
+                                ELSE payload END
                         WHERE id = ? AND status = 'assigned'
-                    """, arguments: [s.eventId])
-                    // Free the worker — but only if it still holds this exact
+                    """, arguments: [s.workerId, s.workerId, s.eventId])
+                    // Release the worker, but only if it still holds this exact
                     // event and is still busy, so we never clobber a completion
                     // that landed between the read and this write.
                     try db.execute(sql: """
-                        UPDATE workers SET status = 'idle',
+                        UPDATE workers SET status = ?,
                             currentEventId = NULL, currentEventTokens = NULL, currentSlug = NULL,
                             currentCacheReadTokens = NULL, currentInputTokens = NULL,
                             currentPromptHash = NULL, currentSessionLabel = NULL,
                             currentCwdBasename = NULL
                         WHERE workerId = ? AND status = 'busy' AND currentEventId = ?
-                    """, arguments: [s.workerId, s.eventId])
+                    """, arguments: [s.isPool ? "draining" : "idle", s.workerId, s.eventId])
+                    return db.changesCount > 0
                 }
-                logger.info("reclaimStrandedEvents: re-enqueued stranded event \(s.eventId), freed worker \(s.workerId)")
+                if s.isPool && freed {
+                    logger.warning("reclaimStrandedEvents: re-enqueued stranded event \(s.eventId) excluding \(s.workerId); left \(s.workerId) draining and handed it to the cycler")
+                    toCycle.append(s.workerId)
+                } else if freed {
+                    logger.info("reclaimStrandedEvents: re-enqueued stranded event \(s.eventId) excluding \(s.workerId); non-pool worker \(s.workerId) set idle, not cycled")
+                } else {
+                    logger.info("reclaimStrandedEvents: re-enqueued stranded event \(s.eventId); worker \(s.workerId) no longer held it")
+                }
             } catch {
                 logger.warning("reclaimStrandedEvents: recovery failed for \(s.workerId): \(error)")
             }
         }
+        if !toCycle.isEmpty, let cycler = cycleStuckWorkers {
+            await cycleBounded(cycler, toCycle)
+        }
+    }
+
+    /// Hand to the cycler every pool worker that has been 'draining' with no
+    /// event for longer than `drainingCycleThreshold`.
+    ///
+    /// 'draining' is meant to be a waypoint: WorkerManager.cycleWorker drains,
+    /// spawns the replacement, SIGTERMs, and unregisters the row. Nothing
+    /// finished the job when the drain came from anywhere else. Heartbeats
+    /// preserve draining (WorkerActions heartbeat paths) and the stale sweep
+    /// deletes only draining rows whose heartbeat stopped, so a live session
+    /// drained by hand stayed out of the pool for good. On 12/15 a dispatcher
+    /// session drained five workers with worker_drain to keep them off its
+    /// task (its `excludeSessionIds` payload was being ignored), and on 12/16
+    /// the pool starved until Evan noticed and ran worker_cycle on each.
+    ///
+    /// `drainingSince` is kept by triggers on `workers` (migration v47), so
+    /// every path into draining starts the clock. Never touched: non-pool rows
+    /// (`poolSlotSQLPredicate`, which leaves out coordinator and sidecar
+    /// sessions), a worker with a currentEventId, and a worker any event is
+    /// still 'assigned' to. A stale heartbeat is left to the stale sweep.
+    private func cycleLongDrainingWorkers() async {
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let aliveSinceMs = nowMs - Int64(workerHeartbeatFreshness * 1000)
+        let drainedBeforeMs = nowMs - Int64(Self.drainingCycleThreshold * 1000)
+
+        struct Drained { let workerId: String; let label: String; let since: Int64 }
+        let drained: [Drained]
+        do {
+            drained = try await dbPool.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT workerId, sessionLabel, drainingSince FROM workers
+                    WHERE status = 'draining'
+                      AND (currentEventId IS NULL OR currentEventId = '')
+                      AND lastHeartbeat >= ?
+                      AND drainingSince IS NOT NULL AND drainingSince < ?
+                      AND \(poolSlotSQLPredicate)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM workerEvents e
+                          WHERE e.assignedTo = workers.workerId AND e.status = 'assigned')
+                    """, arguments: [aliveSinceMs, drainedBeforeMs])
+                    .compactMap { row -> Drained? in
+                        guard let wid = row["workerId"] as? String,
+                              let since = row["drainingSince"] as? Int64 else { return nil }
+                        return Drained(workerId: wid, label: (row["sessionLabel"] as? String) ?? "", since: since)
+                    }
+            }
+        } catch {
+            logger.warning("cycleLongDrainingWorkers: query failed: \(error)")
+            return
+        }
+
+        let live = Set(drained.map(\.workerId))
+        drainingCycleRequestedAt = drainingCycleRequestedAt.filter { live.contains($0.key) }
+        let due = drained.filter { d in
+            guard let last = drainingCycleRequestedAt[d.workerId] else { return true }
+            return now.timeIntervalSince(last) >= Self.drainingCycleCooldown
+        }
+        guard !due.isEmpty, let cycler = cycleStuckWorkers else { return }
+
+        for d in due {
+            let minutes = (nowMs - d.since) / 60_000
+            logger.warning("cycleLongDrainingWorkers: \(d.workerId) (\(d.label)) draining with no event for \(minutes)m; handing it to the cycler")
+            drainingCycleRequestedAt[d.workerId] = now
+        }
+        await cycleBounded(cycler, due.map(\.workerId))
+    }
+
+    func cycleLongDrainingWorkersForTesting() async {
+        await cycleLongDrainingWorkers()
+    }
+
+    func reclaimStrandedEventsForTesting() async {
+        await reclaimStrandedEvents()
     }
 
     /// Close sonar_dm workerEvents that have sat `assigned` past `sonarDMTtl`

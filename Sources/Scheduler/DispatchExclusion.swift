@@ -50,20 +50,32 @@ enum DispatchExclusion {
         return (sql, StatementArguments(args))
     }
 
-    /// Predicate over a `workerEvents` row: true when the event's
-    /// `exclude_session_ids` names none of this worker's three names. The
+    /// Predicate over a `workerEvents` row: true when the event's exclusion
+    /// list names none of this worker's three names. The
     /// json_valid guard sits in a CASE so json_each never sees a non-JSON
     /// payload (dispatchToChannel falls back to the raw prompt when
     /// serialization fails); a malformed row would otherwise error the whole
     /// claim query for every worker.
+    ///
+    /// Both spellings are read. The dispatcher writes `exclude_session_ids`,
+    /// but a session enqueueing by hand through worker_event_enqueue writes the
+    /// task-metadata spelling `excludeSessionIds`, and until 12/16 that list was
+    /// silently ignored. On 12/15 a dispatcher session re-enqueued its task
+    /// three times with `excludeSessionIds`, watched the same worker claim it,
+    /// and fell back to worker_drain on five workers that nothing then cycled
+    /// (the 12/16 pool starvation).
     static func eventPredicate(workerId: String, sessionId: String?, sessionLabel: String?) -> (sql: String, arguments: StatementArguments) {
         let sql = """
             (CASE WHEN json_valid(payload) THEN NOT EXISTS (
                 SELECT 1 FROM json_each(payload, '$.\(eventPayloadKey)') x
                 WHERE x.value IN (?, ?, ?)
+                UNION ALL
+                SELECT 1 FROM json_each(payload, '$.\(taskMetadataKey)') y
+                WHERE y.value IN (?, ?, ?)
             ) ELSE 1 END)
             """
         // '' never matches: ids(fromTaskMetadata:) drops empty strings.
-        return (sql, [workerId, sessionId ?? "", sessionLabel ?? ""])
+        let names: [DatabaseValueConvertible] = [workerId, sessionId ?? "", sessionLabel ?? ""]
+        return (sql, StatementArguments(names + names))
     }
 }

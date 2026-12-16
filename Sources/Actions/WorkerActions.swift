@@ -786,7 +786,7 @@ let workerActions: [SonataAction] = [
     // POST /api/worker/drain — mark worker as draining (cycling)
     SonataAction(
         name: "worker_drain",
-        description: "Mark a worker as draining so it won't receive new events.",
+        description: "Mark a worker as draining so it won't receive new events. Not a routing tool: HealthMonitor cycles (respawns) a pool worker left draining with no event for 10 min. To keep one event off a worker, list its workerId in the event payload's exclude_session_ids instead.",
         group: "/api/worker",
         path: "/drain",
         method: .post,
