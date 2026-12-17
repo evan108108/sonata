@@ -339,6 +339,78 @@
       "evanMessages": [],
       "owners": [],
       "expect": "no-ask"
+    },
+    {
+      "name": "a \"?\" inside a quoted phrase is reported speech, not an ask (91b95ade, 12/14 correction)",
+      "now": "2026-12-17T14:00:00Z",
+      "message": {
+        "thread_id": "91b95ade-57e8-4f4c-b9e1-0f1b2bcf19c3",
+        "message_id": "<010001a275102034-a72bc8b7-c550-4ed7-8331-43fe628c725f-000000@email.amazonses.com>",
+        "subject": "Correction: why Scout went quiet last night",
+        "timestamp": "2026-12-14T14:58:40.766Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Last night I told you Scout hadn't answered my \"are you back?\" email and that I didn't know why. Now I do: Scout never got it. Its silence doesn't mean its main session is broken.\n\nYou don't need to do anything about this one."
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "no-ask"
+    },
+    {
+      "name": "control: a real \"?\" outside the quotes is still an ask, even with a quoted \"?\" in the same line",
+      "now": "2026-12-17T14:00:00Z",
+      "message": {
+        "thread_id": "91b95ade-57e8-4f4c-b9e1-0f1b2bcf19c3",
+        "message_id": "<fixture-control-quoted-q>",
+        "subject": "Correction: why Scout went quiet last night",
+        "timestamp": "2026-12-14T14:58:40.766Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Scout never answered my \"are you back?\" email. Can you restart it?"
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "an ask with no \"?\" of its own: \"One thing needs you\" (f482f759, 12/14), whose only \"?\" is quoted",
+      "now": "2026-12-17T14:00:00Z",
+      "message": {
+        "thread_id": "f482f759-f820-45bc-817e-3f42471f2196",
+        "message_id": "<fixture-f482f759>",
+        "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+        "timestamp": "2026-12-14T02:36:05.151Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "What's quiet is Scout's main session. My email asking \"are you back?\" hasn't reached any session there.\n\nOne thing needs you when you're next on Scout's Mac: the Supervisor session there says \"Login expired · Please run /login\"."
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "ORPHAN"
+    },
+    {
+      "name": "control: \"Nothing needs you\" is not an ask",
+      "now": "2026-12-17T14:00:00Z",
+      "message": {
+        "thread_id": "f482f759-f820-45bc-817e-3f42471f2196",
+        "message_id": "<fixture-nothing-needs-you>",
+        "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+        "timestamp": "2026-12-14T02:36:05.151Z",
+        "from": "Sona Claude <sona@agentmail.to>",
+        "to": [
+          "evan108108@gmail.com"
+        ],
+        "extracted_text": "Scout is back and scoring. Nothing needs you here."
+      },
+      "evanMessages": [],
+      "owners": [],
+      "expect": "no-ask"
     }
   ]
 }

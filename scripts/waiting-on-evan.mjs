@@ -32,8 +32,9 @@
  *                  shipped, done) without an Evan reply. Keyed by thread id
  *                  and re-armed by any Sona→Evan message sent after the
  *                  dismissal, so a new ask on that thread is judged again.
- *        no-ask    no "?" line and none of "want me to / should I / OK to /
- *                  may I / your call" (quoted text and URLs ignored)
+ *        no-ask    no "?" outside double quotes and none of "want me to /
+ *                  should I / OK to / may I / your call / needs you" (reply
+ *                  quotes, URLs and a "?" inside quotes ignored)
  *        owned     a pending/active mem_task or an upcoming enabled calendar
  *                  event names the thread id (full or first 8), an issue/PR or
  *                  ticket ref from the ask sentences (#916, AE-254), or the
@@ -124,8 +125,16 @@ const PARKED_RE = /\bI won['’]t ask again\b/i;
 // "Reply 'deploy' and I will run it" asks with no "?": the 12/12 deploy ask
 // (fc0c54a6) read as no-ask that way. Only a quoted word after "reply" counts,
 // and not the AFK sign-off (Reply "back" to exit AFK).
-const ASK_PHRASE_RE = /\b(?:(?:want me to|should i|ok to|okay to|may i|your call)\b|reply\s+(?:with\s+)?["'“‘](?!back["'”’]))/i;
+// "One thing needs you when you're next on Scout's Mac" (f482f759, 12/14) asks
+// with no "?" of its own; "Nothing needs you" does not.
+const ASK_PHRASE_RE = /\b(?:(?:want me to|should i|ok to|okay to|may i|your call)\b|(?<!\bnothing\s)needs you\b|reply\s+(?:with\s+)?["'“‘](?!back["'”’]))/i;
 const URL_RE = /\bhttps?:\/\/\S+/g;
+// A "?" inside double quotes is reported speech, not an ask: the 12/14
+// correction 91b95ade ("Last night I told you Scout hadn't answered my
+// "are you back?" email") was flagged ORPHAN on that "?" alone. Strip
+// double-quoted spans before looking for "?"; ASK_PHRASE_RE still sees them.
+const QUOTED_SPAN_RE = /["“][^"“”\n]*["”]/g;
+const asksQuestion = (s) => s.replace(QUOTED_SPAN_RE, "").includes("?") || ASK_PHRASE_RE.test(s);
 const REF_RE = /#\d{2,6}\b|\b(?:AE|ADA|AL|SCT)-\d+\b/gi;
 const QUOTE_HEADER_RE = /^On .+wrote:\s*$/m;
 // Leading Re:/Fwd: and AFK routing tags, in any order. An ask sent while AFK
@@ -180,7 +189,7 @@ function askSentences(body) {
     const clean = line.replace(URL_RE, "").trim();
     if (!clean) continue;
     for (const s of clean.split(/(?<=[.?!])\s+/)) {
-      if (s.includes("?") || ASK_PHRASE_RE.test(s)) out.push(s.trim());
+      if (asksQuestion(s)) out.push(s.trim());
     }
   }
   return out;
@@ -193,7 +202,7 @@ function askRefs(body) {
   const refs = new Set();
   for (const line of body.split("\n")) {
     const clean = line.replace(URL_RE, "");
-    if (!(clean.includes("?") || ASK_PHRASE_RE.test(clean))) continue;
+    if (!asksQuestion(clean)) continue;
     for (const r of clean.match(REF_RE) ?? []) refs.add(r.toUpperCase());
   }
   return [...refs];
