@@ -23,6 +23,10 @@ private func rowToCalendarResponseForAction(_ row: CalendarEventRow) -> Calendar
         maxTurns: row.maxTurns,
         taskType: row.taskType,
         notifyTarget: row.notifyTarget,
+        checkCommand: row.checkCommand,
+        checkTimeoutSec: row.checkTimeoutSec,
+        checkExpect: row.checkExpect,
+        lastResult: row.lastResult,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt
     )
@@ -57,6 +61,33 @@ private func advanceScheduleForAction(_ scheduledAt: Int64, by recurrence: Strin
         }
         return scheduledAt + msPerDay
     }
+}
+
+// MARK: - checkCommand (v48)
+
+private let checkCommandDescription = "Optional pre-fire shell check, run under /bin/zsh -c with the same environment as scheduler shell jobs. Exit 0 (and output matching checkExpect, when set) records the fire as executed with lastResult \"PASS (check): <last 500 chars of output>\" and spawns nothing (no worker, no DM). Any other outcome (non-zero exit, timeout, checkExpect mismatch) fires as usual, with the prompt prefixed by \"Check command exited <code>. Output:\\n<last 2000 chars>\\n\\n\". Use it for dated conditional commitments whose check is one command (git show origin/main:<file> | grep …, a D1 COUNT), so a passing check costs no worker session. Output is stdout and stderr combined."
+
+private let checkExpectDescription = "Optional regex the check's output must match (anywhere) for a PASS. Set it whenever an empty result would be ambiguous: a broken lookup and an empty set both exit 0 and print nothing. Have the command print what proves the condition, and require it here."
+
+private let checkTimeoutDescription = "Seconds before the check is killed and treated as a FAIL (default \(CalendarCheck.defaultTimeoutSec), max \(CalendarCheck.maxTimeoutSec))."
+
+/// Reject an unusable checkExpect / checkTimeoutSec before it is stored: a bad
+/// regex would otherwise fail every fire, and a bad timeout would be clamped silently.
+private func validateCheckParams(_ params: ActionParams) throws {
+    if let expect = params.string("checkExpect"), !expect.isEmpty,
+       let reason = CalendarCheck.invalidExpectReason(expect) {
+        throw ActionError.invalidParam("checkExpect", reason)
+    }
+    if let t = params.int("checkTimeoutSec"), t > CalendarCheck.maxTimeoutSec {
+        throw ActionError.invalidParam("checkTimeoutSec", "at most \(CalendarCheck.maxTimeoutSec) seconds (0 or less clears it)")
+    }
+}
+
+/// The caveat returned when a stored row has a check but no checkExpect.
+private func checkWarning(checkCommand: String?, checkExpect: String?) -> String? {
+    guard CalendarCheck.Spec(command: checkCommand, timeoutSec: nil, expect: checkExpect) != nil,
+          checkExpect?.isEmpty ?? true else { return nil }
+    return "checkCommand has no checkExpect, so ANY exit 0 is a PASS, including a lookup that printed nothing. If an empty result could mean the lookup broke, make the command print what proves the condition and set checkExpect to require it."
 }
 
 let calendarActions: [SonataAction] = [
@@ -143,7 +174,7 @@ let calendarActions: [SonataAction] = [
     // POST /api/calendar — create event
     SonataAction(
         name: "calendar_create",
-        description: "Create a calendar event.",
+        description: "Create a calendar event. With checkCommand set, the fire runs that shell check first and spawns nothing when it passes; see checkCommand.",
         group: "/api/calendar",
         path: "/",
         method: .post,
@@ -160,8 +191,12 @@ let calendarActions: [SonataAction] = [
             ActionParam("maxTurns", .integer, description: "Max turns override"),
             ActionParam("taskType", .string, required: true, description: "Task type"),
             ActionParam("notifyTarget", .string, description: "Optional DM target (session id / worker id / label / peer name / \"supervisor\"). When set, fire DMs this target instead of spawning a worker; falls back to worker spawn if the target isn't live at fire time."),
+            ActionParam("checkCommand", .string, description: checkCommandDescription),
+            ActionParam("checkExpect", .string, description: checkExpectDescription),
+            ActionParam("checkTimeoutSec", .integer, description: checkTimeoutDescription),
         ],
         handler: { ctx in
+            try validateCheckParams(ctx.params)
             let title = try ctx.params.require("title")
             let scheduledAt = Int64(try ctx.params.requireInt("scheduledAt"))
             let taskType = try ctx.params.require("taskType")
@@ -174,6 +209,9 @@ let calendarActions: [SonataAction] = [
             let model = ctx.params.string("model")
             let maxTurns = ctx.params.int("maxTurns")
             let notifyTarget = ctx.params.string("notifyTarget")
+            let checkCommand = ctx.params.string("checkCommand").flatMap { $0.isEmpty ? nil : $0 }
+            let checkExpect = ctx.params.string("checkExpect").flatMap { $0.isEmpty ? nil : $0 }
+            let checkTimeoutSec = ctx.params.int("checkTimeoutSec").flatMap { $0 > 0 ? $0 : nil }
 
             let id = newUUID()
             let now = nowMs()
@@ -185,15 +223,17 @@ let calendarActions: [SonataAction] = [
                         INSERT INTO calendarEvents
                             (id, title, description, prompt, scheduledAt, recurrence,
                              runCount, enabled, project, workingDir, model, maxTurns,
-                             taskType, notifyTarget, createdAt, updatedAt)
-                        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             taskType, notifyTarget, checkCommand, checkTimeoutSec, checkExpect,
+                             createdAt, updatedAt)
+                        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         arguments: [
                             id, title, description, prompt,
                             scheduledAt, recurrence,
                             enabled, project, workingDir,
                             model, maxTurns, taskType,
-                            notifyTarget, now, now
+                            notifyTarget, checkCommand, checkTimeoutSec, checkExpect,
+                            now, now
                         ]
                     )
                 }
@@ -201,10 +241,11 @@ let calendarActions: [SonataAction] = [
                 throw ActionError.database(error.localizedDescription)
             }
             await ctx.scheduler?.reload()
-            if let warning = NotifyTargetSemantics.calendarEventWarning(notifyTarget: notifyTarget, taskType: taskType) {
-                return StoreResponse(id: id, warnings: [warning])
-            }
-            return StoreResponse(id: id)
+            let warnings = [
+                NotifyTargetSemantics.calendarEventWarning(notifyTarget: notifyTarget, taskType: taskType),
+                checkWarning(checkCommand: checkCommand, checkExpect: checkExpect),
+            ].compactMap { $0 }
+            return StoreResponse(id: id, warnings: warnings.isEmpty ? nil : warnings)
         }
     ),
 
@@ -229,9 +270,13 @@ let calendarActions: [SonataAction] = [
             ActionParam("maxTurns", .integer, description: "New max turns"),
             ActionParam("taskType", .string, description: "New task type"),
             ActionParam("notifyTarget", .string, description: "New notifyTarget (empty string clears)"),
+            ActionParam("checkCommand", .string, description: "New pre-fire shell check (empty string clears). " + checkCommandDescription),
+            ActionParam("checkExpect", .string, description: "New checkExpect regex (empty string clears). " + checkExpectDescription),
+            ActionParam("checkTimeoutSec", .integer, description: "New check timeout in seconds (0 or less clears). " + checkTimeoutDescription),
         ],
         handler: { ctx in
             let id = try ctx.params.require("id")
+            try validateCheckParams(ctx.params)
 
             let now = nowMs()
             var setClauses: [String] = ["updatedAt = ?"]
@@ -253,6 +298,17 @@ let calendarActions: [SonataAction] = [
                 setClauses.append("notifyTarget = ?")
                 args.append(v.isEmpty ? DatabaseValue.null : v.databaseValue)
             }
+            for key in ["checkCommand", "checkExpect"] {
+                if let v = ctx.params.string(key) {
+                    // Empty string is an explicit clear, as for notifyTarget.
+                    setClauses.append("\(key) = ?")
+                    args.append(v.isEmpty ? DatabaseValue.null : v.databaseValue)
+                }
+            }
+            if let v = ctx.params.int("checkTimeoutSec") {
+                setClauses.append("checkTimeoutSec = ?")
+                args.append(v > 0 ? v.databaseValue : DatabaseValue.null)
+            }
 
             args.append(id)
             let sql = "UPDATE calendarEvents SET \(setClauses.joined(separator: ", ")) WHERE id = ?"
@@ -266,26 +322,32 @@ let calendarActions: [SonataAction] = [
                 throw ActionError.database(error.localizedDescription)
             }
             await ctx.scheduler?.reload()
-            // Warn when this update decides what the row does at fire time
-            // (notifyTarget, prompt or taskType) and the resulting row will
-            // be DMed instead of run. An unrelated edit (enable, reschedule)
-            // of an existing notify row stays quiet.
-            let touchesFireBehaviour = ["notifyTarget", "prompt", "taskType"]
+            // Warn when this update decides what the row does at fire time and
+            // the resulting row will be DMed instead of run (notifyTarget,
+            // prompt or taskType), or will PASS on any exit 0 (checkCommand /
+            // checkExpect). An unrelated edit (enable, reschedule) stays quiet.
+            let touchesNotify = ["notifyTarget", "prompt", "taskType"]
                 .contains { ctx.params.string($0) != nil }
-            if touchesFireBehaviour {
-                let stored: (notifyTarget: String?, taskType: String?)?
+            let touchesCheck = ["checkCommand", "checkExpect"]
+                .contains { ctx.params.string($0) != nil }
+            if touchesNotify || touchesCheck {
+                let stored: (notifyTarget: String?, taskType: String?, checkCommand: String?, checkExpect: String?)?
                 do {
                     stored = try await ctx.dbPool.read { db in
-                        try Row.fetchOne(db, sql: "SELECT notifyTarget, taskType FROM calendarEvents WHERE id = ?", arguments: [id])
-                            .map { (notifyTarget: $0["notifyTarget"] as String?, taskType: $0["taskType"] as String?) }
+                        try Row.fetchOne(db, sql: "SELECT notifyTarget, taskType, checkCommand, checkExpect FROM calendarEvents WHERE id = ?", arguments: [id])
+                            .map { (notifyTarget: $0["notifyTarget"] as String?, taskType: $0["taskType"] as String?,
+                                    checkCommand: $0["checkCommand"] as String?, checkExpect: $0["checkExpect"] as String?) }
                     }
                 } catch {
                     throw ActionError.database(error.localizedDescription)
                 }
-                if let stored,
-                   let warning = NotifyTargetSemantics.calendarEventWarning(
-                       notifyTarget: stored.notifyTarget, taskType: stored.taskType) {
-                    return PatchResponse(id: id, warnings: [warning])
+                if let stored {
+                    let warnings = [
+                        touchesNotify ? NotifyTargetSemantics.calendarEventWarning(
+                            notifyTarget: stored.notifyTarget, taskType: stored.taskType) : nil,
+                        touchesCheck ? checkWarning(checkCommand: stored.checkCommand, checkExpect: stored.checkExpect) : nil,
+                    ].compactMap { $0 }
+                    if !warnings.isEmpty { return PatchResponse(id: id, warnings: warnings) }
                 }
             }
             return PatchResponse(id: id)

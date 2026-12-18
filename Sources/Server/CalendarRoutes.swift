@@ -23,6 +23,10 @@ struct CalendarEventRow: FetchableRecord, PersistableRecord, Codable {
     var maxTurns: Int?
     var taskType: String
     var notifyTarget: String?
+    var checkCommand: String?
+    var checkTimeoutSec: Int?
+    var checkExpect: String?
+    var lastResult: String?
     var createdAt: Int64
     var updatedAt: Int64
 }
@@ -81,6 +85,10 @@ struct CalendarEventResponse: Encodable {
     let maxTurns: Int?
     let taskType: String
     let notifyTarget: String?
+    let checkCommand: String?
+    let checkTimeoutSec: Int?
+    let checkExpect: String?
+    let lastResult: String?
     let createdAt: Int64
     let updatedAt: Int64
 
@@ -102,6 +110,10 @@ struct CalendarEventResponse: Encodable {
         try c.encodeIfPresent(maxTurns, forKey: .maxTurns)
         try c.encode(taskType, forKey: .taskType)
         try c.encodeIfPresent(notifyTarget, forKey: .notifyTarget)
+        try c.encodeIfPresent(checkCommand, forKey: .checkCommand)
+        try c.encodeIfPresent(checkTimeoutSec, forKey: .checkTimeoutSec)
+        try c.encodeIfPresent(checkExpect, forKey: .checkExpect)
+        try c.encodeIfPresent(lastResult, forKey: .lastResult)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(updatedAt, forKey: .updatedAt)
     }
@@ -112,6 +124,7 @@ struct CalendarEventResponse: Encodable {
         case lastRunAt, lastRunStatus, runCount
         case enabled, project, workingDir, model, maxTurns, taskType
         case notifyTarget
+        case checkCommand, checkTimeoutSec, checkExpect, lastResult
         case createdAt, updatedAt
     }
 }

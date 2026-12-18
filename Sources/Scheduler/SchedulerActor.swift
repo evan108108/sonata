@@ -16,6 +16,11 @@ struct ScheduledEntry: Sendable {
     /// falls back to the payload's normal path so a durable schedule still
     /// fires. `nil` (the vast majority of rows) fires as it always has.
     let notifyTarget: String?
+    /// Optional pre-fire shell check (v48, calendar events only). When set,
+    /// the fire runs it first: PASS records the result and spawns nothing;
+    /// FAIL fires as usual with the check's output in front of the prompt.
+    /// See CalendarCheck.
+    var check: CalendarCheck.Spec? = nil
 
     enum JobType: String, Sendable {
         case spawnClaude = "spawn-claude"
@@ -234,7 +239,7 @@ public actor SchedulerActor {
             }
             // Try calendarEvents
             let calRow: Row? = try dbPool.read { db in
-                try Row.fetchOne(db, sql: "SELECT id, title, prompt, taskType, workingDir, model, maxTurns, notifyTarget FROM calendarEvents WHERE id = ?", arguments: [jobId])
+                try Row.fetchOne(db, sql: "SELECT id, title, prompt, taskType, workingDir, model, maxTurns, notifyTarget, checkCommand, checkTimeoutSec, checkExpect FROM calendarEvents WHERE id = ?", arguments: [jobId])
             }
             if let row = calRow, let id = row["id"] as? String {
                 let title = row["title"] as? String ?? id
@@ -243,8 +248,12 @@ public actor SchedulerActor {
                 let model = row["model"] as? String
                 let maxTurns = row["maxTurns"] as? Int
                 let notifyTarget = row["notifyTarget"] as? String
+                let check = CalendarCheck.Spec(
+                    command: row["checkCommand"] as? String,
+                    timeoutSec: row["checkTimeoutSec"] as? Int,
+                    expect: row["checkExpect"] as? String)
                 let payload: ScheduledEntry.JobPayload = .claude(prompt: prompt, workingDir: workingDir, model: model, maxTurns: maxTurns)
-                let entry = ScheduledEntry(id: id, name: title, jobType: .spawnClaude, nextFireTime: Date(), payload: payload, notifyTarget: notifyTarget)
+                let entry = ScheduledEntry(id: id, name: title, jobType: .spawnClaude, nextFireTime: Date(), payload: payload, notifyTarget: notifyTarget, check: check)
                 logger.info("Triggering calendar event \"\(title)\" immediately (loaded from DB)")
                 await fireJob(entry: entry, source: .calendarEvent)
                 return
@@ -289,7 +298,8 @@ public actor SchedulerActor {
         let calendarEntries: [(ScheduledEntry, JobSource)] = try await dbPool.read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT id, title, prompt, scheduledAt, recurrence, taskType,
-                       workingDir, model, maxTurns, notifyTarget, createdAt
+                       workingDir, model, maxTurns, notifyTarget, createdAt,
+                       checkCommand, checkTimeoutSec, checkExpect
                 FROM calendarEvents
                 WHERE enabled = 1
             """)
@@ -351,7 +361,11 @@ public actor SchedulerActor {
                     payload = .internalFunc(name: prompt ?? taskTypeStr)
                 }
 
-                return (ScheduledEntry(id: id, name: title, jobType: jobType, nextFireTime: nextFire, payload: payload, notifyTarget: notifyTarget), .calendarEvent)
+                let check = CalendarCheck.Spec(
+                    command: row["checkCommand"] as? String,
+                    timeoutSec: row["checkTimeoutSec"] as? Int,
+                    expect: row["checkExpect"] as? String)
+                return (ScheduledEntry(id: id, name: title, jobType: jobType, nextFireTime: nextFire, payload: payload, notifyTarget: notifyTarget, check: check), .calendarEvent)
             }
         }
 
@@ -496,6 +510,29 @@ public actor SchedulerActor {
             var resultText: String? = nil
             var errorText: String? = nil
 
+            // Pre-fire check (v48). PASS: record it and do nothing else (no DM,
+            // no worker). FAIL: fire as usual, with the check's output in front
+            // of the prompt so the worker starts from what failed.
+            // `fireEntry` is what the notify/exec paths below run: the entry
+            // itself, or on a FAIL the entry with the check's output prefixed.
+            var checkPassed = false
+            var checkSummary: String? = nil
+            var promptPrefix: String? = nil
+            if let check = entry.check {
+                logger.info("Running pre-fire check for job \(entry.id): \(check.command.prefix(80))")
+                switch await CalendarCheck.run(check, logger: logger) {
+                case .pass(let result):
+                    checkPassed = true
+                    resultText = result
+                    logger.info("Job \(entry.id): check passed, nothing spawned")
+                case .fail(let prefix, let summary):
+                    checkSummary = summary
+                    promptPrefix = prefix
+                    logger.info("Job \(entry.id): \(summary), firing as usual")
+                }
+            }
+            let fireEntry = promptPrefix.map { entry.withPromptPrefix($0) } ?? entry
+
             // notify_target branch (v43). If the schedule row carries a
             // notifyTarget AND the payload has a text body worth DMing,
             // try to DM that target first. On sent → skip normal execution.
@@ -504,8 +541,8 @@ public actor SchedulerActor {
             // DM body; they always take the exec path.
             var dmAttempted = false
             var dmSucceeded = false
-            if let target = entry.notifyTarget, !target.isEmpty,
-               let bodyText = entry.notifyBodyText() {
+            if !checkPassed, let target = fireEntry.notifyTarget, !target.isEmpty,
+               let bodyText = fireEntry.notifyBodyText() {
                 dmAttempted = true
                 let outcome = await SchedulerActor.attemptScheduledNotify(
                     target: target,
@@ -519,7 +556,7 @@ public actor SchedulerActor {
                 case .sent(let messageId):
                     dmSucceeded = true
                     resultText = NotifyTargetSemantics.notifiedResult(
-                        target: target, messageId: messageId, payload: entry.payload)
+                        target: target, messageId: messageId, payload: fireEntry.payload)
                     logger.info("Job \(entry.id): DMed notifyTarget=\(target) instead of spawning worker")
                 case .fellBackNotLive(let reason):
                     logger.warning("Job \(entry.id): notifyTarget=\(target) not live at fire (\(reason)) — falling back to worker spawn")
@@ -528,9 +565,9 @@ public actor SchedulerActor {
                 }
             }
 
-            if !dmSucceeded {
+            if !dmSucceeded && !checkPassed {
                 do {
-                    switch entry.payload {
+                    switch fireEntry.payload {
                     case .claude(let prompt, let workingDir, let model, let maxTurns):
                         logger.info("Firing spawn-claude job \(entry.id)")
                         resultText = try await claudeRunner.run(
@@ -567,6 +604,10 @@ public actor SchedulerActor {
                 }
             }
 
+            if let checkSummary {
+                resultText = "\(checkSummary); fired: " + (resultText ?? "")
+            }
+
             let finalStatus = runStatus
             let finalResult = resultText
             let finalError = errorText
@@ -579,9 +620,9 @@ public actor SchedulerActor {
                     case .calendarEvent:
                         try db.execute(sql: """
                             UPDATE calendarEvents
-                            SET lastRunAt = ?, lastRunStatus = ?, runCount = runCount + 1, updatedAt = ?
+                            SET lastRunAt = ?, lastRunStatus = ?, lastResult = ?, runCount = runCount + 1, updatedAt = ?
                             WHERE id = ?
-                        """, arguments: [nowMs, finalStatus, nowMs, entry.id])
+                        """, arguments: [nowMs, finalStatus, Self.calendarLastResult(result: finalResult, error: finalError), nowMs, entry.id])
 
                     case .scheduledJob:
                         let nowSec = Date().timeIntervalSince1970 * 1000
@@ -602,6 +643,13 @@ public actor SchedulerActor {
 
         // Re-queue if recurring
         await requeue(entry: entry, source: source)
+    }
+
+    /// What a calendar fire stores in lastResult (v48): the run's result and,
+    /// when it failed, its error. nil when there is neither.
+    static func calendarLastResult(result: String?, error: String?) -> String? {
+        let parts = [result, error.map { "error: \($0)" }].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " | ")
     }
 
     /// Called when a detached job task finishes. Decrements active count and drains pending queue.
@@ -656,7 +704,8 @@ public actor SchedulerActor {
             jobType: entry.jobType,
             nextFireTime: nextFire,
             payload: entry.payload,
-            notifyTarget: entry.notifyTarget
+            notifyTarget: entry.notifyTarget,
+            check: entry.check
         )
 
         // Insert in sorted position
@@ -837,6 +886,33 @@ public actor SchedulerActor {
         timeout: TimeInterval = shellTimeout,
         killGrace: TimeInterval = shellKillGrace
     ) async throws -> String {
+        let outcome = try await runShellOutcome(
+            command, baseEnvironment: baseEnvironment, timeout: timeout, killGrace: killGrace)
+        guard outcome.exitCode == 0 else {
+            throw SchedulerError.shellFailed(exitCode: outcome.exitCode, output: outcome.output)
+        }
+        return outcome.output
+    }
+
+    /// How a shell run ended. `timedOut` is true when the timeout fired and the
+    /// job's group was signalled, whatever exit status it then reported: a TERM
+    /// trap can `exit 0`, and a calendar check (CalendarCheck) must not read
+    /// that as a pass.
+    struct ShellOutcome: Sendable, Equatable {
+        let exitCode: Int32
+        let output: String
+        let timedOut: Bool
+    }
+
+    /// `runShellCommand` without the throw on a non-zero exit. Throws only when
+    /// the process cannot be launched. Same environment, timeout and
+    /// process-group handling.
+    static func runShellOutcome(
+        _ command: String,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        timeout: TimeInterval = shellTimeout,
+        killGrace: TimeInterval = shellKillGrace
+    ) async throws -> ShellOutcome {
         try await withCheckedThrowingContinuation { continuation in
             let state = ShellRunState()
             let process = Process()
@@ -852,14 +928,11 @@ public actor SchedulerActor {
 
             @Sendable func finish(_ result: (status: Int32, output: String)) {
                 readEnd.readabilityHandler = nil
-                if result.status == 0 {
-                    continuation.resume(returning: result.output)
-                } else {
-                    continuation.resume(throwing: SchedulerError.shellFailed(
-                        exitCode: result.status,
-                        output: result.output
-                    ))
-                }
+                continuation.resume(returning: ShellOutcome(
+                    exitCode: result.status,
+                    output: result.output,
+                    timedOut: state.didTimeOut
+                ))
             }
 
             readEnd.readabilityHandler = { handle in
@@ -877,6 +950,7 @@ public actor SchedulerActor {
             timer.schedule(wallDeadline: .now() + timeout)
             timer.setEventHandler {
                 guard process.isRunning else { return }
+                state.markTimedOut()
                 let signalled = SchedulerActor.terminateJobGroup(
                     pid: process.processIdentifier,
                     command: command,
@@ -952,6 +1026,20 @@ private final class ShellRunState: @unchecked Sendable {
     private var eofSeen = false
     private var exitStatus: Int32?
     private var completed = false
+    private var timedOut = false
+
+    /// Set by the timeout timer before it signals the job.
+    func markTimedOut() {
+        lock.lock()
+        defer { lock.unlock() }
+        timedOut = true
+    }
+
+    var didTimeOut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timedOut
+    }
 
     func append(_ chunk: Data) {
         lock.lock()

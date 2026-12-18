@@ -1588,5 +1588,18 @@ extension DatabaseMigrator {
                 WHERE status = 'draining' AND drainingSince IS NULL
             """)
         }
+
+        // v48: a pre-fire shell check on calendar events (CalendarCheck).
+        // checkCommand runs first at fire time; exit 0 (and output matching
+        // checkExpect, when set) records a PASS and spawns nothing, anything
+        // else fires as before with the check's output in front of the
+        // prompt. lastResult: calendar fires only kept a status string, so a
+        // PASS (or "check exited 1; fired: Task created: …") had nowhere to go.
+        // All nullable: old rows fire exactly as before.
+        registerMigration("v48_calendar_check_command") { db in
+            for column in ["checkCommand TEXT", "checkTimeoutSec INTEGER", "checkExpect TEXT", "lastResult TEXT"] {
+                do { try db.execute(sql: "ALTER TABLE calendarEvents ADD COLUMN \(column)") } catch { /* column exists */ }
+            }
+        }
     }
 }
