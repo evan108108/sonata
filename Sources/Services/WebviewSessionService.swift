@@ -209,6 +209,12 @@ final class WebviewSessionService {
         let extractionMs: Int
         let blockCount: Int
         let mainBlockCount: Int
+        /// "empty_main_content" and/or "bot_challenge:<kind>"; empty on a
+        /// normal page. See ReadPageWarnings.
+        let warnings: [String]
+        /// First 300 chars of body innerText, set only when the extraction
+        /// came back empty, so the caller sees what was on the page.
+        let bodyTextSample: String?
     }
 
     /// Run the three-stage pulpie pipeline against a session's live DOM and
@@ -257,13 +263,22 @@ final class WebviewSessionService {
         let markdown = try await markdownPass(wv, labels: labelMap)
         touch(tab)
 
+        let mainBlockCount = labels.filter { $0 == .main }.count
+        let warnings = ReadPageWarnings.warnings(
+            probe: pass.probe, markdown: markdown, mainBlockCount: mainBlockCount)
+        let bodyTextSample = ReadPageWarnings.isEmptyExtraction(
+            markdown: markdown, mainBlockCount: mainBlockCount)
+            ? ReadPageWarnings.bodyTextSample(pass.probe.bodyText) : nil
+
         return PageRead(
             url: pass.url,
             title: pass.title,
             markdown: markdown,
             extractionMs: Int((Date().timeIntervalSince(started) * 1000).rounded()),
             blockCount: pass.ids.count,
-            mainBlockCount: labels.filter { $0 == .main }.count)
+            mainBlockCount: mainBlockCount,
+            warnings: warnings,
+            bodyTextSample: bodyTextSample)
     }
 
     /// Stage 2's output, minus the anchors (which stay on the page).
@@ -272,6 +287,7 @@ final class WebviewSessionService {
         let texts: [String]
         let url: String
         let title: String
+        let probe: ReadPageWarnings.Probe
     }
 
     private func simplifyPass(_ wv: WKWebView) async throws -> SimplifyPass {
@@ -286,9 +302,29 @@ final class WebviewSessionService {
         // and drops every block to `other` (verified 2026-07-21: newsroom went
         // 21/49 main -> 0/49). Task #4's classifier fixtures store `html` per
         // block for the same reason.
+        // The challenge probe is read BEFORE simplify runs, from the same page.
+        // It only reads (innerText, src/action/id/class); it never clicks.
         let js = """
         \(source)
         ;(() => {
+          const body = document.body;
+          const bodyText = body ? (body.innerText || body.textContent || '') : '';
+          const srcs = [];
+          document.querySelectorAll('iframe[src], script[src]').forEach(e => { if (srcs.length < 200) srcs.push(String(e.src).slice(0, 300)); });
+          document.querySelectorAll('form[action]').forEach(e => { if (srcs.length < 220) srcs.push(String(e.getAttribute('action')).slice(0, 300)); });
+          const markers = [];
+          document.querySelectorAll('[id], [class]').forEach(e => {
+            if (markers.length >= 600) return;
+            if (e.id) markers.push(String(e.id).slice(0, 100));
+            const c = e.getAttribute('class');
+            if (c) markers.push(c.slice(0, 200));
+          });
+          const probe = {
+            bodyText: bodyText.slice(0, \(ReadPageWarnings.Limits.bodyTextCap)),
+            bodyTextLength: bodyText.length,
+            resourceURLs: srcs,
+            elementMarkers: markers
+          };
           const r = globalThis.__pulpieSimplify({ includeHtml: true });
           globalThis.__pulpieRead = {
             anchors: Object.fromEntries(r.blocks.map(b => [String(b.item_id), b.anchor]))
@@ -297,7 +333,8 @@ final class WebviewSessionService {
             ids: r.blocks.map(b => String(b.item_id)),
             texts: r.blocks.map(b => b.html),
             url: location.href,
-            title: document.title
+            title: document.title,
+            probe
           };
         })()
         """
@@ -311,9 +348,17 @@ final class WebviewSessionService {
                         cont.resume(throwing: DriveError.js("pulpie simplify returned no block list"))
                         return
                     }
+                    let url = d["url"] as? String ?? ""
+                    let title = d["title"] as? String ?? ""
+                    let p = d["probe"] as? [String: Any] ?? [:]
+                    let probe = ReadPageWarnings.Probe(
+                        url: url, title: title,
+                        bodyText: p["bodyText"] as? String ?? "",
+                        bodyTextLength: (p["bodyTextLength"] as? NSNumber)?.intValue ?? 0,
+                        resourceURLs: p["resourceURLs"] as? [String] ?? [],
+                        elementMarkers: p["elementMarkers"] as? [String] ?? [])
                     cont.resume(returning: SimplifyPass(
-                        ids: ids, texts: texts,
-                        url: d["url"] as? String ?? "", title: d["title"] as? String ?? ""))
+                        ids: ids, texts: texts, url: url, title: title, probe: probe))
                 case .failure(let err):
                     cont.resume(throwing: DriveError.js(err.localizedDescription))
                 }

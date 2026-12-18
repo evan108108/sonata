@@ -189,11 +189,12 @@ enum MCPToolHandlers {
                     return (false, "read: requires macOS 15 or later (the pulpie CoreML model targets macOS 15)")
                 }
                 let r = try await WebviewSessionService.shared.readPage(sessionId: sid)
-                let payload: [String: Any] = [
+                var payload: [String: Any] = [
                     "url": r.url, "title": r.title, "markdown": r.markdown,
                     "extractionMs": r.extractionMs, "blockCount": r.blockCount,
-                    "mainBlockCount": r.mainBlockCount,
+                    "mainBlockCount": r.mainBlockCount, "warnings": r.warnings,
                 ]
+                if let sample = r.bodyTextSample { payload["bodyTextSample"] = sample }
                 let json = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 return (true, json)
@@ -768,7 +769,7 @@ enum MCPToolSchemas {
         ],
         [
             "name": "read",
-            "description": "Compact markdown of the page's main content (via pulpie classifier). Complement to `look`: `look` returns structured JSON for deciding next action, `read` returns markdown for consumption. Returns { url, title, markdown, extractionMs, blockCount, mainBlockCount }.",
+            "description": "Compact markdown of the page's main content (via pulpie classifier). Complement to `look`: `look` returns structured JSON for deciding next action, `read` returns markdown for consumption. Returns { url, title, markdown, extractionMs, blockCount, mainBlockCount, warnings[], bodyTextSample? }. `warnings` is empty on a normal page; \"empty_main_content\" means nothing was extracted and \"bot_challenge:<kind>\" (cloudflare, duckduckgo, google, perimeterx, akamai, datadome, hcaptcha, recaptcha) means a bot wall was served. Neither means unreachable: retry another way, never solve the challenge. `bodyTextSample` (first 300 chars of body text) is present only when the extraction is empty.",
             "inputSchema": ["type": "object", "properties": ["sessionId": ["type": "string"]], "required": ["sessionId"]],
         ],
         [
