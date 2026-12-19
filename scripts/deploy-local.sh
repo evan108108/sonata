@@ -29,6 +29,11 @@
 #   ./scripts/deploy-local.sh --no-build     # deploy the existing .build/release binary
 #   ./scripts/deploy-local.sh --no-launch    # swap the binary but don't relaunch
 #   ./scripts/deploy-local.sh --skip-plugins # skip the managed-plugin drift check + rebuild
+#   ./scripts/deploy-local.sh --check-holds  # list what would ship, check holds, exit (no build)
+#   ./scripts/deploy-local.sh --release-hold <sha> --approval <id of Evan's reply>
+#
+# Holds: before building, the script lists every commit since the last deploy
+# and stops if one is in deploy-holds.json (see scripts/deploy-hold-check.mjs).
 #
 # Managed-plugin drift: by default the script checks whether any registered
 # plugin's source repo is ahead of the installed release at
@@ -46,19 +51,40 @@ BIN_SRC="$REPO/.build/release/Sonata"
 RESOURCE_BUNDLE="$APP/Sonata_Sonata.bundle"
 TMP_BUNDLE="/tmp/Sonata_Sonata.bundle.deploytmp"
 BRIDGE_URL="http://localhost:3211/mcp"
+RUNTIME_DIR="/Users/evan/memory/claude/runtime"
+DEPLOY_RECORD="$RUNTIME_DIR/last-sonata-deploy.json"
+DEPLOY_HOLDS="$RUNTIME_DIR/deploy-holds.json"
+HOLD_RELEASE_LOG="$RUNTIME_DIR/deploy-hold-releases.jsonl"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 BUILD=1; LAUNCH=1; BAR=0
 SKIP_PLUGINS=0
+CHECK_HOLDS_ONLY=0
+HOLD_ARGS=()
+WANTS_VALUE=""
 for a in "$@"; do
+  if [ -n "$WANTS_VALUE" ]; then HOLD_ARGS+=("$WANTS_VALUE" "$a"); WANTS_VALUE=""; continue; fi
   case "$a" in
+    --check-holds)  CHECK_HOLDS_ONLY=1 ;;
+    --release-hold|--approval) WANTS_VALUE="$a" ;;
     --no-build)     BUILD=0 ;;
     --no-launch)    LAUNCH=0 ;;
     --bar|--live)   BAR=1 ;;   # force the animated build bar even without a TTY
     --skip-plugins) SKIP_PLUGINS=1 ;;
-    -h|--help)   sed -n '1,34p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '1,39p' "$0"; exit 0 ;;
     *) echo "unknown flag: $a" >&2; exit 2 ;;
   esac
 done
+[ -z "$WANTS_VALUE" ] || { echo "$WANTS_VALUE needs a value" >&2; exit 2; }
+
+# A non-zero exit here (held, unknown, or no node) stops the deploy via set -e.
+hold_check() {
+  node "$SCRIPT_DIR/deploy-hold-check.mjs" --repo "$REPO" --record "$DEPLOY_RECORD" \
+    --holds "$DEPLOY_HOLDS" --log "$HOLD_RELEASE_LOG" \
+    ${HOLD_ARGS[@]+"${HOLD_ARGS[@]}"} "$@"
+}
+if [ "$CHECK_HOLDS_ONLY" -eq 1 ]; then hold_check --dry-run; exit 0; fi
+
 # Plugin drift check runs AFTER Sonata is confirmed healthy at the bottom
 # of the script — see the "managed-plugin drift" block near EOF. The check
 # needs the bridge up so plugin_install can be called, and putting it
@@ -79,10 +105,13 @@ restore_bundle() { [ -d "$TMP_BUNDLE" ] && mv "$TMP_BUNDLE" "$RESOURCE_BUNDLE" 2
 # with Sonata down. 2026-11-21 12:37: the 782cf62 deploy's `mv` failed after
 # the quit, exit 1, and Sonata stayed down ~45h until a manual launch.
 RELAUNCH_ON_FAIL=0
+# Only remove a stage file this run wrote: a run stopped by the hold check must
+# not delete the binary another deploy has staged.
+STAGED=0
 on_exit() {
   local rc=$?
   restore_bundle
-  rm -f "$BIN_STAGE"
+  if [ "$STAGED" -eq 1 ]; then rm -f "$BIN_STAGE"; fi
   if [ "$rc" -ne 0 ] && [ "$RELAUNCH_ON_FAIL" -eq 1 ]; then
     echo "==> deploy failed after quitting Sonata — relaunching whatever binary is installed" >&2
     open "$APP" || echo "ERROR: relaunch failed; Sonata is DOWN — open $APP by hand" >&2
@@ -190,6 +219,9 @@ render_build() {
 
 cd "$REPO"
 
+hold_check
+CHECKED_HEAD="$(git rev-parse HEAD)"
+
 if [ "$BUILD" -eq 1 ]; then
   if [ -t 1 ] || [ "$BAR" -eq 1 ]; then
     # Interactive terminal: build in the background and animate a progress bar.
@@ -205,6 +237,12 @@ if [ "$BUILD" -eq 1 ]; then
     swift build -c release
   fi
 fi
+# The checkout is shared: if someone moved HEAD during the build, the binary may
+# hold commits the first check never saw.
+if [ "$(git rev-parse HEAD)" != "$CHECKED_HEAD" ]; then
+  echo "==> HEAD moved during the build; checking holds again"
+  hold_check
+fi
 [ -f "$BIN_SRC" ] || { echo "ERROR: $BIN_SRC not found — build first (drop --no-build)"; exit 1; }
 
 echo "==> HEAD: $(git -C "$REPO" log -1 --format='%h %s')"
@@ -213,6 +251,7 @@ echo "==> HEAD: $(git -C "$REPO" log -1 --format='%h %s')"
 # Stage + verify BEFORE quitting: if the copy fails, Sonata is still running
 # its old binary and nothing in the .app has changed.
 echo "==> staging binary ($(stat -f '%z' "$BIN_SRC") bytes) → $BIN_STAGE"
+STAGED=1
 cp "$BIN_SRC" "$BIN_STAGE"
 cmp -s "$BIN_SRC" "$BIN_STAGE" || { echo "ERROR: staged binary doesn't match $BIN_SRC — Sonata left untouched" >&2; exit 1; }
 
@@ -269,7 +308,6 @@ mv "$TMP_BUNDLE" "$RESOURCE_BUNDLE"
 # MCP fingerprint monitor attaches this record to a tool-definition alert so
 # the change can be traced to its commits (2026-10-09: 13 commits shipped,
 # 3 tool definitions flagged, triaged by hand).
-DEPLOY_RECORD="/Users/evan/memory/claude/runtime/last-sonata-deploy.json"
 # Every step here is best-effort: a missing record or git hiccup must never
 # abort a deploy (set -e applies to failing command substitutions).
 DEPLOY_SHA="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
