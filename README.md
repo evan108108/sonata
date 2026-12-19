@@ -136,7 +136,7 @@ Sonata exposes 230+ tools through its MCP server, organized by domain:
 | Documents | `doc_index`, `doc_get`, `doc_patch`, `mem_doc_search` |
 | Entities & graph | `mem_entity_upsert`, `mem_entity_search`, `mem_relation_create`, `mem_expand` |
 | Plugins | `plugin_install`, `plugin_enable`, `plugin_list`, `plugin_config` |
-| System | `system_ping`, `system_status`, `system_backup`, `system_deploy` |
+| System | `system_ping`, `system_status`, `system_backup` |
 
 Tool schemas are discoverable over the MCP protocol at runtime. See [docs/mcp-tools.md](docs/mcp-tools.md) for a full catalogue.
 

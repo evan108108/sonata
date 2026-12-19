@@ -79,7 +79,7 @@ done
 
 # A non-zero exit here (held, unknown, or no node) stops the deploy via set -e.
 hold_check() {
-  node "$SCRIPT_DIR/deploy-hold-check.mjs" --repo "$REPO" --record "$DEPLOY_RECORD" \
+  node "$SCRIPT_DIR/deploy-hold-check.mjs" --target local --repo "$REPO" --record "$DEPLOY_RECORD" \
     --holds "$DEPLOY_HOLDS" --log "$HOLD_RELEASE_LOG" \
     ${HOLD_ARGS[@]+"${HOLD_ARGS[@]}"} "$@"
 }

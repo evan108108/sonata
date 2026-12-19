@@ -46,6 +46,7 @@ done
 cmp -s "$W/scripts/deploy-local.sh" "$W/mutant/deploy-local.sh" && { echo "SETUP FAILED: mutation removed nothing"; exit 1; }
 
 PASS=0; FAIL=0; OUT=""; RC=0
+thold() { printf '{"target":"%s","heldFor":"Evan","reason":"parked machine","memoryId":"c433c5ed","since":"2026-12-18"}' "$1"; }
 hold() { printf '{"sha":"%s","heldFor":"Evan","reason":"parked fix","memoryId":"6514f6b0","since":"2026-12-17"}' "$1"; }
 setup() { # $1 = last deployed sha, $2 = holds file content
   rm -f "$W/built" "$LOG" "$W/during-build"; g reset -q --hard "$TIP"
@@ -78,6 +79,17 @@ ok "a held commit that is already live doesn't block" built - "1 hold(s) on file
 
 setup "$BASE" "[$(hold "$H7")]"; g reset -q --hard "$BASE"; commit other >/dev/null; g cherry-pick "$HELD" >/dev/null; run
 ok "a cherry-picked copy of a held commit stops the deploy" stopped 1 "the same patch"
+
+setup "$BASE" "[$(thold local)]"; run
+ok "a hold on this machine stops the deploy" stopped 1 "every deploy to local is held for Evan since 2026-12-18: parked machine"
+setup "$BASE" "[$(thold scout-cloud)]"; run
+ok "a hold on Scout's Mac doesn't block a local deploy" built - "1 hold(s) on file, 0 in this deploy"
+setup "$BASE" "[$(thold scout)]"; run
+ok "a hold on a target the check doesn't know stops" stopped 3 'unknown target "scout"'
+setup "$BASE" '[{"heldFor":"Evan","reason":"r","memoryId":"m","since":"d"}]'; run
+ok "a hold with neither sha nor target stops" stopped 3 "needs either a sha or a target"
+setup "$BASE" "[{\"target\":\"local\",$(hold "$H7" | cut -c2-)]"; run
+ok "a hold with both sha and target stops" stopped 3 "needs either a sha or a target"
 
 setup "$BASE" "[]"; rm "$RT/deploy-holds.json"; run
 ok "missing holds file stops" stopped 3 "UNKNOWN"

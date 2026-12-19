@@ -76,13 +76,6 @@ struct BackupResponse: Encodable {
     let sizeMB: String
 }
 
-struct DeployResponse: Encodable {
-    let success: Bool
-    let step: String          // "build" | "copy" | "codesign" | "done"
-    let error: String?
-    let message: String?
-}
-
 struct ActivityItem: Encodable {
     let id: String
     let type: String        // worker_completed | email_replied | scheduled_job_run | calendar_event_fired | supervisor_alert | background_thinking_output

@@ -4,10 +4,11 @@
   Canonical Info.plist for /Applications/Sonata.app.
 
   Sonata is an SPM executable, not an Xcode app — there is no project-level
-  plist generation. This file is the source-of-truth; the system_deploy action
-  (Sources/Actions/SystemActions.swift) copies it onto Sonata.app/Contents on
-  every deploy so the URL scheme registration survives binary swaps. To change
-  bundle metadata or register a new scheme, edit this file and redeploy.
+  plist generation. This file is the source-of-truth; it carries
+  the URL scheme registration. No deploy script copies it: deploy-local.sh
+  leaves the installed Contents/Info.plist alone. To change bundle metadata or
+  register a new scheme, edit this file, copy it onto Sonata.app/Contents, then
+  run deploy-local.sh, which re-signs the app.
 -->
 <plist version="1.0">
 <dict>
