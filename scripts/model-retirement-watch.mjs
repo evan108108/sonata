@@ -17,6 +17,8 @@
  *      - Scout's lead-discovery repo, READ-ONLY, from origin/main (git grep on
  *        the origin/main tree after a best-effort `git fetch origin main`). This
  *        script never writes to that repo.
+ *      - the product repo, adaptengine-monorepo, READ-ONLY, from origin/main
+ *        (apps/ and packages/). Tests, docs and archived migrations are skipped.
  *      Comment lines, test fixtures and file names (*.xsd, *.json, ...) are
  *      skipped. A literal counts only if its vendor prefix is one OpenRouter
  *      uses (taken from the live list itself, plus a static set).
@@ -25,11 +27,22 @@
  *      /models list leaves out embedding models, and
  *      openai/text-embedding-3-small would read as "retired".
  *   3. Flags each collected id that is ABSENT, or whose expiration_date falls
- *      within EXPIRY_WINDOW_DAYS.
+ *      within the owner's window (EXPIRY_WINDOW_DAYS): 14 days for Sona and
+ *      Scout, 60 for the product repo. 14 is too short there: a fix needs a
+ *      ticket, an owner, a reviewed PR, a fleet deploy and updated prompt rows
+ *      in the tenant databases. OpenRouter gave gpt-4.1-mini only about 4-5
+ *      weeks' notice (no date on 12/13, 2027-01-14 on 12/20/2026), so 60 days
+ *      means we hear about a date the day after it is published. The wide
+ *      window isn't noisy, because each id is filed once (see --act).
+ *   An absent id with a routing suffix (":online", ":nitro", ":floor") is judged
+ *   by its base id, because OpenRouter doesn't list those variants.
  *
  * Controls (every run, printed last):
  *   - CONTROL google/gemini-2.5-flash is known-retired: it must be flagged
  *     absent, or the lookup is broken.
+ *   - CONTROL openai/gpt-4.1-mini must be FOUND in the monorepo scan, or that
+ *     scan is broken. It sits in applied migrations (v1-tenant-org 0001, 0015),
+ *     which aren't edited, so it outlives the model's replacement in the code.
  *   - The list must hold at least MIN_LIST_SIZE models, and at least one
  *     collected id must be present, so a parse that finds nothing can't pass
  *     as "all retired".
@@ -42,6 +55,11 @@
  *     "Model retirement watch (Sona):"), unless one is already pending/active.
  *   - ids from Scout's code  → ONE email to Scout, sent only when the set of
  *     Scout findings changes, naming file:line and replacement candidates.
+ *   - ids from the monorepo  → ONE pending mem_task (title prefix "Model
+ *     retirement watch (AdaptEngine):"), never an email. Each id is filed once
+ *     when it starts expiring and once more if it goes absent. An id that is
+ *     named only in migrations is listed in the audit but isn't a finding:
+ *     applied migrations can't be edited, so it would be flagged forever.
  *   - Evan gets an email only when a Scout finding is client-facing (a scoring
  *     path) and is still there 2+ days after Scout was told. Once per finding.
  *   State: ~/.sonata/state/model-retirement-watch.json. It's seeded with the
@@ -62,7 +80,7 @@ import path from "node:path";
 
 const MODELS_URL = "https://openrouter.ai/api/v1/models?output_modalities=all";
 const CONTROL_RETIRED_ID = "google/gemini-2.5-flash";
-const EXPIRY_WINDOW_DAYS = 14;
+const EXPIRY_WINDOW_DAYS = { sona: 14, scout: 14, monorepo: 60 };
 const MIN_LIST_SIZE = 100;
 const HTTP_TIMEOUT_MS = 30_000;
 const DAY_MS = 86_400_000;
@@ -74,12 +92,16 @@ const SONATA_REPO = "/Users/evan/memory/Sonata";
 const MEMORY_SCRIPTS_DIR = "/Users/evan/memory/scripts";
 const SCOUT_REPO = "/Users/evan/enginable/lead-discovery";
 const SCOUT_REF = "origin/main";
+const MONOREPO = "/Users/evan/enginable/eng-meta/adaptengine-monorepo";
+const MONOREPO_REF = "origin/main";
+const MONOREPO_CONTROL_ID = "openai/gpt-4.1-mini";
 const MEM = "/Users/evan/memory/bin/mem";
 const SONATA_API = process.env.SONATA_API || "http://localhost:3211";
 const STATE_FILE = path.join(HOME, ".sonata", "state", "model-retirement-watch.json");
 const SCOUT_TO = "scoutleader@agentmail.to";
 const EVAN_TO = "evan108108@gmail.com";
 const SONA_TASK_PREFIX = "Model retirement watch (Sona):";
+const MONOREPO_TASK_PREFIX = "Model retirement watch (AdaptEngine):";
 const TASK_LIST_LIMIT = 1000;
 
 const TEXT_EXTS = new Set([".md", ".sh", ".mjs", ".js", ".cjs", ".ts", ".json", ".txt", ".yaml", ".yml", ".swift", ".toml", ".py"]);
@@ -89,6 +111,10 @@ const STATIC_VENDORS = ["anthropic", "google", "openai", "meta-llama", "mistrala
 const LITERAL_RE = /(["'`])([a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9.:_-]*[a-z0-9])\1/g;
 const COMMENT_LINE_RE = /^\s*(\/\/|#(?!!)|\*|\/\*|--)/;
 const SCOUT_SKIP_PATH_RE = /(^|\/)(test|tests|fixtures|__tests__)\//;
+const MONOREPO_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh", ".sql", ".py", ".toml", ".yaml", ".yml", ".jsonc"]);
+const MONOREPO_SKIP_PATH_RE = /(^|\/)(test|tests|fixtures|__tests__|__mocks__|docs|node_modules|_archived[^/]*)\/|\.(test|spec)\.[a-z]+$/;
+const MIGRATION_PATH_RE = /(^|\/)migrations\//;
+const ROUTING_SUFFIX_RE = /:(online|nitro|floor)$/;
 // Scout files whose model choice changes what clients receive.
 const CLIENT_FACING_RE = /(score|decompose|analy[sz]e|match)/i;
 
@@ -184,6 +210,37 @@ function collectScout(out) {
   return `${SCOUT_REF} ${head} (${fetchNote})`;
 }
 
+// One `git grep` over the tree instead of a `git show` per file: the monorepo
+// has thousands of files.
+function collectMonorepo(out) {
+  let fetchNote = "fetched";
+  try {
+    git(MONOREPO, ["fetch", "-q", "origin", "main"], { stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
+  } catch (e) {
+    fetchNote = `fetch FAILED (${e.message.split("\n")[0].slice(0, 120)}), using the local ${MONOREPO_REF}`;
+  }
+  let head, hits;
+  try {
+    head = git(MONOREPO, ["log", "-1", "--format=%h %cI", MONOREPO_REF]).trim();
+    hits = git(MONOREPO, ["grep", "-nIzE", "[\"'`][a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9.:_-]*[\"'`]", MONOREPO_REF, "--", "apps", "packages"]);
+  } catch (e) {
+    broken.push(`monorepo ${MONOREPO_REF} unreadable: ${e.message.split("\n")[0]}`);
+    return null;
+  }
+  for (const row of hits.split("\n")) {
+    // -z: "<ref>:<path>\0<line>\0<text>"
+    const [where, lineNo, text] = row.split("\0");
+    if (text === undefined || COMMENT_LINE_RE.test(text)) continue;
+    const rel = where.slice(MONOREPO_REF.length + 1);
+    if (!MONOREPO_EXTS.has(path.extname(rel)) || MONOREPO_SKIP_PATH_RE.test(rel)) continue;
+    for (const m of text.matchAll(LITERAL_RE)) {
+      if (FILE_NAME_SUFFIX.test(m[2])) continue;
+      out.push({ id: m[2], file: `adaptengine-monorepo@${MONOREPO_REF}:${rel}`, line: Number(lineNo), owner: "monorepo", migration: MIGRATION_PATH_RE.test(rel) });
+    }
+  }
+  return `${MONOREPO_REF} ${head} (${fetchNote})`;
+}
+
 async function fetchModels() {
   const res = await fetch(MODELS_URL, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`GET ${MODELS_URL} → HTTP ${res.status}`);
@@ -241,12 +298,12 @@ async function sendEmail(to, subject, text) {
   if (!res.ok) throw new Error(`email send → HTTP ${res.status}: ${body.slice(0, 300)}`);
 }
 
-function openSonaTask() {
+function openTask(prefix) {
   for (const status of ["pending", "active"]) {
     const rows = execFileSync(MEM, ["task", "list", "--status", status, "--limit", String(TASK_LIST_LIMIT)], { encoding: "utf8" });
     const n = rows.split("\n").filter(Boolean).length;
     if (n >= TASK_LIST_LIMIT) throw new Error(`task list status=${status} returned ${n} rows (= limit); can't dedup safely`);
-    const hit = rows.split("\n").find((l) => l.includes(`] ${SONA_TASK_PREFIX}`));
+    const hit = rows.split("\n").find((l) => l.includes(`] ${prefix}`));
     if (hit) return hit;
   }
   return null;
@@ -258,18 +315,39 @@ function fmtFinding(f) {
   return `- ${f.id}: ${f.why}\n    at ${where}\n    replacement candidates: ${repl}`;
 }
 
-async function act(findings, scoutHead) {
+// Each id is filed once per kind ("expiring", then "absent"), so a task that was
+// closed with a product ticket isn't re-filed every day until the fix lands.
+function actMonorepo(findings, head, state, now) {
+  const filed = (state.monorepo ||= {});
+  const fresh = findings.filter((f) => filed[f.id]?.kind !== f.kind);
+  if (findings.length && !fresh.length) console.log("act: every monorepo finding was already filed; no task");
+  if (fresh.length) {
+    const existing = openTask(MONOREPO_TASK_PREFIX);
+    if (existing) { console.log(`act: monorepo task already open, not filing another: ${existing.trim()}`); return; }
+    const title = `${MONOREPO_TASK_PREFIX} ${fresh.map((f) => f.id).join(", ")}`;
+    const prompt = `The daily model-retirement watch read adaptengine-monorepo ${head} and found OpenRouter model ids that are retired or about to be (absent from ${MODELS_URL}, or expiring within ${EXPIRY_WINDOW_DAYS.monorepo} days).\n\n${fresh.map(fmtFinding).join("\n")}\n\nSteps:\n1. Re-run /opt/homebrew/bin/node /Users/evan/memory/Sonata/scripts/model-retirement-watch.mjs (no --act). A finding may already be gone.\n2. Find which call sites are live: usage_events in each tenant database records the model that answered (operation_key, metadata.model). Also read the stored prompt rows (strategic_score_prompts, signal_prompts). SELECT only.\n3. Search Evenflow (board Adaptengine) for an existing ticket and add to it, or file ONE with the date, the live call sites, the stored rows and a suggested replacement.\nDo NOT change the monorepo, write to any D1 database, deploy, or email anyone.`;
+    if (DRY_RUN) console.log(`DRY RUN task: ${title}\n${prompt}`);
+    else console.log(`act: filed monorepo task: ${execFileSync(MEM, ["task", "add", title, "--prompt", prompt, "--project", "adaptengine", "--tags", "model-retirement-watch,automated"], { encoding: "utf8" }).trim().replace(/\s+/g, " ")}`);
+    for (const f of fresh) filed[f.id] = { kind: f.kind, filedAt: now };
+  }
+  const live = new Set(findings.map((f) => f.id));
+  for (const id of Object.keys(filed)) if (!live.has(id)) delete filed[id];
+}
+
+async function act(findings, scoutHead, monorepoHead) {
   const now = Date.now();
   const state = loadState();
   const sona = findings.filter((f) => f.owner === "sona");
   const scout = findings.filter((f) => f.owner === "scout");
 
+  actMonorepo(findings.filter((f) => f.owner === "monorepo"), monorepoHead, state, now);
+
   if (sona.length) {
-    const existing = openSonaTask();
+    const existing = openTask(SONA_TASK_PREFIX);
     if (existing) console.log(`act: Sona task already open, not filing another: ${existing.trim()}`);
     else {
       const title = `${SONA_TASK_PREFIX} ${sona.map((f) => f.id).join(", ")}`;
-      const prompt = `The daily model-retirement watch found OpenRouter model ids in Sona's own code that are retired or about to be (absent from ${MODELS_URL}, or expiring within ${EXPIRY_WINDOW_DAYS} days). A retired id makes the call fail or, worse, fall back silently, the way Scout's scorer ran on Haiku for 6 days (memory a7a3d6f5).\n\n${sona.map(fmtFinding).join("\n")}\n\nSteps:\n1. Re-run /opt/homebrew/bin/node /Users/evan/memory/Sonata/scripts/model-retirement-watch.mjs (no --act). A finding may already be gone.\n2. For each finding, pick a replacement from the live list (the candidates above are a heuristic, so check price and modality) and edit the file. Plugin-owned skills: edit the plugin source, then reinstall; never edit only the installed copy.\n3. Re-run the watch. These ids must no longer be flagged, and the CONTROL line must still read OK.`;
+      const prompt = `The daily model-retirement watch found OpenRouter model ids in Sona's own code that are retired or about to be (absent from ${MODELS_URL}, or expiring within ${EXPIRY_WINDOW_DAYS.sona} days). A retired id makes the call fail or, worse, fall back silently, the way Scout's scorer ran on Haiku for 6 days (memory a7a3d6f5).\n\n${sona.map(fmtFinding).join("\n")}\n\nSteps:\n1. Re-run /opt/homebrew/bin/node /Users/evan/memory/Sonata/scripts/model-retirement-watch.mjs (no --act). A finding may already be gone.\n2. For each finding, pick a replacement from the live list (the candidates above are a heuristic, so check price and modality) and edit the file. Plugin-owned skills: edit the plugin source, then reinstall; never edit only the installed copy.\n3. Re-run the watch. These ids must no longer be flagged, and the CONTROL line must still read OK.`;
       if (DRY_RUN) console.log(`DRY RUN task: ${title}\n${prompt}`);
       else console.log(`act: filed Sona task: ${execFileSync(MEM, ["task", "add", title, "--prompt", prompt, "--project", "sonata", "--tags", "model-retirement-watch,automated"], { encoding: "utf8" }).trim().replace(/\s+/g, " ")}`);
     }
@@ -312,6 +390,7 @@ async function main() {
   const sites = [];
   collectSona(sites);
   const scoutHead = collectScout(sites);
+  const monorepoHead = collectMonorepo(sites);
 
   let models;
   try { models = await fetchModels(); } catch (e) {
@@ -321,7 +400,6 @@ async function main() {
   const byId = new Map(models.map((m) => [m.id, m]));
   const vendors = new Set([...STATIC_VENDORS, ...models.map((m) => m.id.split("/")[0])]);
   const today = Date.now();
-  const horizon = today + EXPIRY_WINDOW_DAYS * DAY_MS;
 
   const relevant = sites.filter((s) => vendors.has(s.id.split("/")[0]));
   const grouped = new Map();
@@ -331,27 +409,30 @@ async function main() {
     grouped.get(k).sites.push(s);
   }
 
-  const status = (id) => {
-    const m = byId.get(id);
-    if (!m) return { bad: true, why: "ABSENT from OpenRouter's model list" };
+  const status = (id, owner = "sona") => {
+    const m = byId.get(id) ?? byId.get(id.replace(ROUTING_SUFFIX_RE, ""));
+    const days = EXPIRY_WINDOW_DAYS[owner];
+    if (!m) return { bad: true, kind: "absent", why: "ABSENT from OpenRouter's model list" };
     if (m.expiration_date) {
       const exp = Date.parse(m.expiration_date);
-      if (Number.isFinite(exp) && exp <= horizon) return { bad: true, why: `EXPIRES ${m.expiration_date} (within ${EXPIRY_WINDOW_DAYS} days)` };
+      if (Number.isFinite(exp) && exp <= today + days * DAY_MS) return { bad: true, kind: "expiring", why: `EXPIRES ${m.expiration_date} (within ${days} days)` };
       return { bad: false, why: `ok (expires ${m.expiration_date})` };
     }
     return { bad: false, why: "ok" };
   };
 
-  console.log(`model-retirement-watch ${new Date(today).toISOString()} | ${models.length} OpenRouter models | Scout read: ${scoutHead ?? "UNREADABLE"}`);
+  console.log(`model-retirement-watch ${new Date(today).toISOString()} | ${models.length} OpenRouter models | Scout read: ${scoutHead ?? "UNREADABLE"} | monorepo read: ${monorepoHead ?? "UNREADABLE"}`);
   console.log("AUDIT (every collected id, file:line):");
   const findings = [];
   let presentCount = 0;
   for (const g of [...grouped.values()].sort((a, b) => a.owner.localeCompare(b.owner) || a.id.localeCompare(b.id))) {
-    const st = status(g.id);
+    const st = status(g.id, g.owner);
+    const migrationsOnly = g.sites.every((s) => s.migration);
+    if (st.bad && migrationsOnly) st.why += " [only in migrations: not a finding]";
     if (!st.bad) presentCount++;
     console.log(`  [${g.owner}] ${g.id} — ${st.why}`);
     for (const s of g.sites) console.log(`      ${s.file}:${s.line}`);
-    if (st.bad) findings.push({ ...g, why: st.why, candidates: replacementCandidates(g.id, models) });
+    if (st.bad && !migrationsOnly) findings.push({ ...g, kind: st.kind, why: st.why, candidates: replacementCandidates(g.id, models) });
   }
 
   if (findings.length) {
@@ -360,7 +441,7 @@ async function main() {
   } else console.log("FINDINGS: none");
 
   if (ACT && findings.length && broken.length === 0) {
-    try { await act(findings, scoutHead); } catch (e) { broken.push(`act failed: ${e.message}`); }
+    try { await act(findings, scoutHead, monorepoHead); } catch (e) { broken.push(`act failed: ${e.message}`); }
   }
 
   if (models.length < MIN_LIST_SIZE) broken.push(`model list has only ${models.length} entries (< ${MIN_LIST_SIZE})`);
@@ -370,8 +451,12 @@ async function main() {
   const controlOk = control.bad && !byId.has(CONTROL_RETIRED_ID);
   if (!controlOk) broken.push(`CONTROL ${CONTROL_RETIRED_ID} was NOT flagged absent`);
 
+  const monorepoControlSites = relevant.filter((s) => s.owner === "monorepo" && s.id === MONOREPO_CONTROL_ID).length;
+  if (monorepoControlSites === 0) broken.push(`CONTROL ${MONOREPO_CONTROL_ID} was NOT found in the monorepo: that scan is broken`);
+
   console.log(`summary: ${grouped.size} ids (${relevant.length} sites), ${findings.length} finding(s): ${findings.map((f) => `${f.owner}:${f.id}`).join(", ") || "none"}`);
   for (const b of broken) console.log(`BROKEN: ${b}`);
+  console.log(`CONTROL ${monorepoControlSites ? "OK" : "FAILED"}: ${MONOREPO_CONTROL_ID} found at ${monorepoControlSites} monorepo site(s)`);
   console.log(controlOk
     ? `CONTROL OK: ${CONTROL_RETIRED_ID} flagged (${control.why})`
     : `CONTROL FAILED: ${CONTROL_RETIRED_ID} not flagged (${control.why}): the lookup is broken`);
