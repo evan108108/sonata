@@ -12,6 +12,12 @@
 #   ./scripts/deploy-plugin-local.sh <name>
 #   ./scripts/deploy-plugin-local.sh <name> --no-build   # use existing artifact
 #   ./scripts/deploy-plugin-local.sh <name> --no-restart # install but leave disabled
+#   ./scripts/deploy-plugin-local.sh <name> --overwrite-ahead-skills
+#                                                        # install even though it erases a
+#                                                        # live skill from an open PR branch
+#
+# Exit codes: 0 installed, 90 HELD (nothing touched: the reinstall would replace
+# a live skill that matches an open, unmerged branch), anything else failed.
 #
 # On success writes ~/.sonata/plugins/<name>/.deployed-sha so
 # check-plugin-drift.sh knows to stop flagging it.
@@ -20,22 +26,27 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/plugin-deploy-common.sh
 source "$SCRIPT_DIR/lib/plugin-deploy-common.sh"
+# shellcheck source=lib/plugin-skill-state.sh
+source "$SCRIPT_DIR/lib/plugin-skill-state.sh"
 
 NAME=""
 DO_BUILD=1
 DO_RESTART=1
+OVERWRITE_AHEAD=0
+EXIT_HELD=90  # deploy-local.sh reads this code; keep the two in step
 
 for arg in "$@"; do
     case "$arg" in
         --no-build)   DO_BUILD=0 ;;
         --no-restart) DO_RESTART=0 ;;
-        -h|--help)    /usr/bin/sed -n '2,20p' "$0"; exit 0 ;;
+        --overwrite-ahead-skills) OVERWRITE_AHEAD=1 ;;
+        -h|--help)    /usr/bin/sed -n '2,23p' "$0"; exit 0 ;;
         -*)           _die "unknown flag: $arg" ;;
         *)            [ -z "$NAME" ] && NAME="$arg" || _die "extra positional arg: $arg" ;;
     esac
 done
 
-[ -n "$NAME" ] || _die "usage: deploy-plugin-local.sh <name> [--no-build] [--no-restart]"
+[ -n "$NAME" ] || _die "usage: deploy-plugin-local.sh <name> [--no-build] [--no-restart] [--overwrite-ahead-skills]"
 
 # ---- resolve source + manifest ----
 
@@ -57,6 +68,27 @@ DIRTY="$(source_is_dirty "$SRC")"
 echo "==> plugin: $NAME"
 echo "==> source: $SRC (HEAD=$HEAD_SHA${DIRTY:+, dirty=$DIRTY})"
 echo "==> build:  $BUILD_CMD"
+
+# ---- unmerged skills ----
+# plugin_install replaces every live skill this plugin owns. One that matches an
+# open PR branch was put there on purpose, so stop before touching anything.
+
+SKILL_LINES="$(skill_state_lines "$SRC" "$NAME")"
+AHEAD="$(printf '%s\n' "$SKILL_LINES" | /usr/bin/grep -F "$SKILLS_AHEAD_PREFIX" || true)"
+case "$SKILL_LINES" in
+    *"couldn't fetch origin"*)
+        _log "WARN: couldn't fetch origin for $SRC, so nothing checked whether a live skill comes from an open PR" ;;
+esac
+if [ -n "$AHEAD" ] && [ "$OVERWRITE_AHEAD" = "0" ]; then
+    _log "HELD: $NAME not reinstalled. It would overwrite live skills from a branch that isn't merged:"
+    while IFS= read -r l; do _log "  $l"; done <<< "$AHEAD"
+    _log "Merge the branch and this clears by itself. To overwrite them with $SRC anyway:"
+    _log "  $SCRIPT_DIR/deploy-plugin-local.sh $NAME --overwrite-ahead-skills"
+    exit "$EXIT_HELD"
+elif [ -n "$AHEAD" ]; then
+    _log "WARN: --overwrite-ahead-skills: replacing live skills from an unmerged branch:"
+    while IFS= read -r l; do _log "  $l"; done <<< "$AHEAD"
+fi
 
 # ---- reachable bridge ----
 # Uses POST-with-init-JSON-RPC probe (matches deploy-local.sh's bridge_up).

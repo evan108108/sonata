@@ -10,6 +10,9 @@
 #    only deploy-local runs the drift check. On 2026-11-03 a prStar prompt rule
 #    was committed and recorded "done", and the live copy lacked it until 11/04
 #    (learning b6928022). Nobody knew. This makes the gap file a task instead.
+#    "skills ahead of main" alone (an open PR's skill installed early) is printed
+#    but files nothing: there is nothing to do until the PR merges, and the state
+#    ends by itself then. It had filed a no-op task on 12/17, 12/18 and 12/20.
 #
 # 2. Served-from-checkout liveness. Runs served-checkout-check.sh, which prints
 #    one line per service that runs straight from a git checkout (prStar :4100,
@@ -80,6 +83,7 @@ drift_check() {
     set -e
 
     if [ "$rc" -eq 0 ]; then
+        [ -z "$report" ] || printf '%s\n' "$report"
         echo "plugin skills: no drift"
         return 0
     fi
@@ -112,6 +116,8 @@ Steps:
    - The source is newer (a committed edit): reinstall with /Users/evan/memory/Sonata/scripts/deploy-plugin-local.sh <plugin>. For prstar, call prstar_active first and wait for in-flight runs to finish, because the reinstall restarts the plugin.
    - The LIVE copy has an edit the source lacks (someone edited the install): port that edit into the source and commit it BEFORE any reinstall, or the reinstall erases it (memory e0f7de31).
    - The source has UNCOMMITTED skill edits: don't ship someone's work in progress. Ask the plugin's owner.
+   - The line says \"installed from origin/<branch>\": the live copy is an open PR's version, and main has edited the same files since. Don't reinstall (deploy-plugin-local.sh refuses with exit 90, and --overwrite-ahead-skills would erase the PR's work). Have the PR's owner merge main into the branch, then copy that branch's files for the skill into the live dir.
+   - The line says \"couldn't fetch origin\": open PR branches were not compared, so the live copy may be one on purpose. Fix the fetch and re-run the check before reinstalling anything.
    - The line says \"owned by\" another plugin or nobody: a reinstall won't overwrite that slot. Report it; don't delete the live dir.
 3. Re-run the check. It must exit 0. Report what differed and what you did."
 

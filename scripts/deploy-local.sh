@@ -40,8 +40,9 @@
 # ~/.sonata/plugins/<name>/. Any drifted plugin is rebuilt and reinstalled
 # via scripts/deploy-plugin-local.sh BEFORE the Sonata binary swap, so the
 # running Sonata always matches the current source tree. --skip-plugins
-# bypasses this (Sonata-only change, staged rollout, etc). A plugin build
-# failure aborts the whole deploy.
+# bypasses this (Sonata-only change, staged rollout, etc). A plugin that fails
+# to build, or is HELD because reinstalling it would erase a live skill from an
+# open PR branch, is reported at the end; it doesn't fail the deploy.
 set -euo pipefail
 
 REPO="/Users/evan/memory/Sonata"
@@ -400,12 +401,24 @@ if [ "$SKIP_PLUGINS" -eq 0 ]; then
     echo "==> plugins with drift — rebuilding + reinstalling:"
     while IFS= read -r p; do [ -n "$p" ] && echo "     - $p"; done <<< "$DRIFTED"
     FAILED=()
+    HELD=()
+    PLUGIN_EXIT_HELD=90  # deploy-plugin-local.sh's EXIT_HELD
     while IFS= read -r p; do
       [ -z "$p" ] && continue
-      if ! "$REPO/scripts/deploy-plugin-local.sh" "$p"; then
-        FAILED+=("$p")
-      fi
+      plugin_rc=0
+      "$REPO/scripts/deploy-plugin-local.sh" "$p" || plugin_rc=$?
+      case "$plugin_rc" in
+        0) ;;
+        "$PLUGIN_EXIT_HELD") HELD+=("$p") ;;
+        *) FAILED+=("$p") ;;
+      esac
     done <<< "$DRIFTED"
+    if [ "${#HELD[@]}" -gt 0 ]; then
+      echo >&2
+      echo "==> HELD: Sonata is deployed, but ${#HELD[@]} plugin(s) were NOT updated, to keep live skills from an" >&2
+      echo "    open PR branch (named above). Merge the branch, or overwrite them with:" >&2
+      for p in "${HELD[@]}"; do echo "     ./scripts/deploy-plugin-local.sh $p --overwrite-ahead-skills" >&2; done
+    fi
     if [ "${#FAILED[@]}" -gt 0 ]; then
       echo >&2
       echo "==> WARN: Sonata is deployed, but ${#FAILED[@]} plugin(s) FAILED to rebuild/install:" >&2
