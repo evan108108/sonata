@@ -361,6 +361,10 @@ struct SonataAction: Sendable {
     /// domain the tool discovers at dispatch time. Default false keeps
     /// existing tools strict.
     let mcpAllowAdditionalArgs: Bool
+    /// True for plugin proxies, whose handler sends every argument upstream,
+    /// declared or not. An unknown key is still reported, but as "passed to the
+    /// plugin" rather than "ignored" (see UnknownParams).
+    let forwardsUndeclaredArgs: Bool
 
     init(
         name: String,
@@ -372,6 +376,7 @@ struct SonataAction: Sendable {
         httpOnly: Bool = false,
         mcpOnly: Bool = false,
         mcpAllowAdditionalArgs: Bool = false,
+        forwardsUndeclaredArgs: Bool = false,
         formatter: MCPFormatter? = nil,
         handler: @escaping @Sendable (ActionContext) async throws -> any Encodable
     ) {
@@ -386,6 +391,7 @@ struct SonataAction: Sendable {
         self.httpOnly = httpOnly
         self.mcpOnly = mcpOnly
         self.mcpAllowAdditionalArgs = mcpAllowAdditionalArgs
+        self.forwardsUndeclaredArgs = forwardsUndeclaredArgs
     }
 
     /// Full HTTP path: group + path

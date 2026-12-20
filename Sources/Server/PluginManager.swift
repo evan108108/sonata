@@ -598,6 +598,7 @@ final class PluginManager: @unchecked Sendable {
             path: routePath,
             method: method,
             params: params,
+            forwardsUndeclaredArgs: true,
             handler: { ctx in
                 // Substitute path parameters (e.g., :message_id → actual value)
                 var targetURL = targetURLTemplate
@@ -663,6 +664,7 @@ final class PluginManager: @unchecked Sendable {
                     path: proxyAction.path,
                     method: proxyAction.method,
                     params: proxyAction.params,
+                    forwardsUndeclaredArgs: proxyAction.forwardsUndeclaredArgs,
                     handler: { ctx in
                         let result = try await originalHandler(ctx)
 

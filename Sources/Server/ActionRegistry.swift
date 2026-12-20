@@ -15,6 +15,12 @@ final class ActionRegistry: @unchecked Sendable {
     /// Live email handler (set after boot, once EmailHandler is constructed) so
     /// approval actions can re-dispatch a sender's pending_approval mail.
     var emailHandler: EmailHandler?
+    /// Once-per-(action, key) log of parameters callers sent that no action declares.
+    let unknownParamLog: UnknownParamLog
+
+    init(unknownParamLog: UnknownParamLog = UnknownParamLog()) {
+        self.unknownParamLog = unknownParamLog
+    }
 
     /// Register a batch of actions. Re-registering an action with the same
     /// name replaces the existing entry (used when plugins re-discover on
@@ -127,8 +133,10 @@ final class ActionRegistry: @unchecked Sendable {
             let action = resolved.action
             let captures = resolved.pathCaptures
 
+            var ignored: [UnknownParam] = []
             do {
-                let params = try await Self.extractHTTPParams(
+                let params: [String: Any]
+                (params, ignored) = try await registry.extractHTTPParams(
                     from: request,
                     context: context,
                     action: action,
@@ -140,7 +148,7 @@ final class ActionRegistry: @unchecked Sendable {
                         return errorResponse(
                             "Missing required parameter: \(p.name)",
                             status: .badRequest
-                        )
+                        ).reportingIgnored(ignored)
                     }
                 }
 
@@ -167,8 +175,10 @@ final class ActionRegistry: @unchecked Sendable {
                 )
                 let result = try await action.handler(ctx)
                 return jsonResponse(AnyEncodable(result), status: httpStatus(for: result))
+                    .reportingIgnored(ignored)
             } catch let error as ActionError {
                 return errorResponse(error.localizedDescription, status: error.httpStatus)
+                    .reportingIgnored(ignored)
             } catch {
                 return errorResponse(
                     "Internal error: \(error.localizedDescription)",
@@ -245,9 +255,11 @@ final class ActionRegistry: @unchecked Sendable {
         let registry = self
         return { request, context in
             let emailHandler = registry.emailHandler
+            var ignored: [UnknownParam] = []
             do {
                 // Extract parameters based on HTTP method and param source
-                let params = try await Self.extractHTTPParams(
+                let params: [String: Any]
+                (params, ignored) = try await registry.extractHTTPParams(
                     from: request,
                     context: context,
                     action: action
@@ -259,7 +271,7 @@ final class ActionRegistry: @unchecked Sendable {
                         return errorResponse(
                             "Missing required parameter: \(p.name)",
                             status: .badRequest
-                        )
+                        ).reportingIgnored(ignored)
                     }
                 }
 
@@ -281,8 +293,10 @@ final class ActionRegistry: @unchecked Sendable {
                 )
                 let result = try await action.handler(ctx)
                 return jsonResponse(AnyEncodable(result), status: httpStatus(for: result))
+                    .reportingIgnored(ignored)
             } catch let error as ActionError {
                 return errorResponse(error.localizedDescription, status: error.httpStatus)
+                    .reportingIgnored(ignored)
             } catch {
                 return errorResponse(
                     "Internal error: \(error.localizedDescription)",
@@ -297,12 +311,16 @@ final class ActionRegistry: @unchecked Sendable {
     /// `pathOverrides` supplies pre-captured path parameters (used by the
     /// runtime plugin-wildcard dispatcher, which extracts `:name` segments
     /// itself rather than relying on Hummingbird's per-action route).
-    private static func extractHTTPParams<Context: RequestContext>(
+    ///
+    /// `ignored` lists the query and body keys the action doesn't declare. Only
+    /// declared keys are copied out below, so those are dropped here. Path
+    /// captures are never in it: they come from the URL template, not the caller.
+    private func extractHTTPParams<Context: RequestContext>(
         from request: Request,
         context: Context,
         action: SonataAction,
         pathOverrides: [String: String] = [:]
-    ) async throws -> [String: Any] {
+    ) async throws -> (params: [String: Any], ignored: [UnknownParam]) {
         var params: [String: Any] = [:]
         let queryParams = request.uri.queryParameters
 
@@ -323,21 +341,21 @@ final class ActionRegistry: @unchecked Sendable {
             switch source {
             case .query, .auto:
                 if let v = queryParams[Substring(p.name)] {
-                    params[p.name] = coerce(String(v), to: p.type)
+                    params[p.name] = Self.coerce(String(v), to: p.type)
                 } else if let v = bodyDict[p.name] {
                     // Declared query-side, but the caller sent a JSON body. Accept
                     // it: a POST whose param happens to be declared .query would
                     // otherwise reject a perfectly well-formed body (this is what
                     // broke `mem archive` — the CLI POSTs {"id":…} to an endpoint
                     // that only read ?id=).
-                    params[p.name] = coerceAny(v, to: p.type)
+                    params[p.name] = Self.coerceAny(v, to: p.type)
                 }
             case .body:
                 if let v = bodyDict[p.name] {
-                    params[p.name] = coerceAny(v, to: p.type)
+                    params[p.name] = Self.coerceAny(v, to: p.type)
                 } else if let v = queryParams[Substring(p.name)] {
                     // Same leniency in the other direction.
-                    params[p.name] = coerce(String(v), to: p.type)
+                    params[p.name] = Self.coerce(String(v), to: p.type)
                 }
             case .path:
                 // Path params extracted from URL segments. Overrides win so
@@ -350,7 +368,10 @@ final class ActionRegistry: @unchecked Sendable {
             }
         }
 
-        return params
+        let supplied = queryParams.map { String($0.key) } + bodyDict.keys
+        let ignored = UnknownParams.find(supplied: supplied, declared: action.params.map(\.name))
+        unknownParamLog.record(action: action.name, surface: "http", unknown: ignored)
+        return (params, ignored)
     }
 
     /// Coerce a string value to the expected type
@@ -465,6 +486,42 @@ final class ActionRegistry: @unchecked Sendable {
         }
     }
 
+    /// Keys in an MCP call that the tool doesn't declare, logged once per pair,
+    /// with the note to show the caller. Pass the arguments as the caller sent
+    /// them, before any session identity is injected.
+    ///
+    /// `schemaNames` and `aliases` cover the tools MCPToolHandlers shims: names
+    /// from the advertised schema, and undeclared spellings the shim accepts.
+    func unknownMCPParams(
+        tool: String,
+        args: [String: Any],
+        schemaNames: [String]? = nil,
+        aliases: Set<String> = []
+    ) -> (params: [UnknownParam], note: String?) {
+        let action = action(named: tool)
+        // Neither source knows the tool: the call itself already failed.
+        guard action != nil || schemaNames != nil else { return ([], nil) }
+        // Router-shaped tools read keys they can't declare up front.
+        if action?.mcpAllowAdditionalArgs == true { return ([], nil) }
+
+        var declared = schemaNames ?? []
+        for p in action?.params ?? [] where !declared.contains(p.name) { declared.append(p.name) }
+
+        var accepted = aliases
+        let forwarded = action?.forwardsUndeclaredArgs ?? false
+        if forwarded, let path = action?.path {
+            // A proxy substitutes `:name` path segments from the arguments.
+            for segment in path.split(separator: "/") where segment.hasPrefix(":") {
+                accepted.insert(String(segment.dropFirst()))
+            }
+        }
+        let unknown = UnknownParams.find(
+            supplied: args.keys.filter { !accepted.contains($0) }, declared: declared
+        )
+        unknownParamLog.record(action: tool, surface: "mcp", unknown: unknown)
+        return (unknown, UnknownParams.note(unknown, declared: declared, forwarded: forwarded))
+    }
+
     // MARK: - Meta Routes (mounted separately)
 
     /// Register the /api/mcp/tools and /api/mcp/call routes
@@ -494,13 +551,15 @@ final class ActionRegistry: @unchecked Sendable {
                 dbPool: dbPool
             )
 
+            // A header, not the result text: HTTP callers parse `result` as JSON.
+            let unknown = registry.unknownMCPParams(tool: body.name, args: body.arguments ?? [:])
             if success {
-                return jsonResponse(MCPCallResponse(result: result))
+                return jsonResponse(MCPCallResponse(result: result)).reportingIgnored(unknown.params)
             } else {
                 return jsonResponse(
                     MCPCallResponse(result: result, error: true),
                     status: .badRequest
-                )
+                ).reportingIgnored(unknown.params)
             }
         }
 
@@ -610,6 +669,17 @@ struct AnyEncodable: Encodable {
 }
 
 // MARK: - Helpers
+
+private extension Response {
+    /// Name the parameters this request sent that had no effect. A header, so
+    /// the JSON body callers parse doesn't change.
+    func reportingIgnored(_ ignored: [UnknownParam]) -> Response {
+        guard let value = UnknownParams.headerValue(ignored) else { return self }
+        var response = self
+        response.headers[UnknownParams.headerName] = value
+        return response
+    }
+}
 
 /// 404 envelope returned by the `/api/plugins/:plugin/**` wildcard fallback
 /// when no SonataAction matches the requested sub-path.

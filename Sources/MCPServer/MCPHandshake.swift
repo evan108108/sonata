@@ -202,7 +202,18 @@ enum MCPHandshake {
             }
         }
 
-        let content: [[String: Any]] = [["type": "text", "text": finalOutput]]
+        var content: [[String: Any]] = [["type": "text", "text": finalOutput]]
+        // Its own block, so a result that is JSON stays parseable on its own.
+        // `args` is what the caller sent; MCPToolHandlers injects identity keys
+        // into its own copy, so those never show up as unknown.
+        let unknown = actionRegistry.unknownMCPParams(
+            tool: toolName, args: args,
+            schemaNames: MCPToolSchemas.declaredNames[toolName],
+            aliases: MCPToolHandlers.acceptedAliases[toolName] ?? []
+        )
+        if let note = unknown.note {
+            content.append(["type": "text", "text": note])
+        }
         let result: [String: Any] = [
             "content": content,
             "isError": !success,

@@ -2,6 +2,18 @@ import Foundation
 import GRDB
 
 enum MCPToolHandlers {
+    /// Spellings the shims below read that no schema declares. Without this
+    /// list they would be reported as ignored when they were honoured.
+    static let acceptedAliases: [String: Set<String>] = [
+        "complete_event": ["eventId"],
+        "fail_event": ["eventId"],
+        "dm_send": ["targetSessionId", "target_session_id", "peer_id"],
+        "sonar_dm_send": ["target", "targetSessionId", "peerId", "fromSessionId"],
+        "sonar_dm_broadcast": ["fromSessionId"],
+        "evaluate": ["js"],
+        "sonata_identify": ["claudeSessionId"],
+    ]
+
     static func handle(
         toolName: String,
         args: [String: Any],
@@ -488,6 +500,16 @@ enum MCPToolHandlers {
 }
 
 enum MCPToolSchemas {
+    /// Tool name → parameter names its advertised schema declares.
+    static let declaredNames: [String: [String]] = Dictionary(
+        uniqueKeysWithValues: all.compactMap { schema in
+            guard let name = schema["name"] as? String else { return nil }
+            let input = schema["inputSchema"] as? [String: Any]
+            let properties = input?["properties"] as? [String: Any] ?? [:]
+            return (name, properties.keys.sorted())
+        }
+    )
+
     static let all: [[String: Any]] = [
         [
             "name": "complete_event",

@@ -60,6 +60,7 @@ let emailWebhookActions: [SonataAction] = [
             ActionParam("sourceIp", .string, description: "Original webhook source IP"),
             ActionParam("wrapEventId", .string, description: "Gift-wrap rumor id, for log correlation"),
             ActionParam("event", .string, description: "Envelope field (direct-param form): AgentMail event type"),
+            ActionParam("event_type", .string, description: "Envelope field (direct-param form): AgentMail (Svix) event type; wins over event"),
             ActionParam("message_id", .string, description: "Envelope field (direct-param form): AgentMail message id"),
             ActionParam("inbox_id", .string, description: "Envelope field (direct-param form): AgentMail inbox id (the inbox address)"),
         ],

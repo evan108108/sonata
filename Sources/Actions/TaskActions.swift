@@ -507,9 +507,11 @@ let taskActions: [SonataAction] = [
         method: .post,
         params: [
             ActionParam("id", .string, required: true, description: "Task ID", source: .query),
+            ActionParam("result", .string, description: "Result summary to save on the task. Omit to keep the current one."),
         ],
         handler: { ctx in
             let id = try ctx.params.require("id")
+            let result = ctx.params.string("result").flatMap { $0.isEmpty ? nil : $0 }
             let now = nowMs()
             let oldStatus = (try? await ctx.dbPool.read { db in
                 try String.fetchOne(db, sql: "SELECT status FROM tasks WHERE id = ?", arguments: [id])
@@ -519,10 +521,11 @@ let taskActions: [SonataAction] = [
                     try db.execute(
                         sql: """
                         UPDATE tasks
-                        SET status = 'completed', completedAt = ?, updatedAt = ?
+                        SET status = 'completed', completedAt = ?, updatedAt = ?,
+                            result = COALESCE(?, result)
                         WHERE id = ?
                         """,
-                        arguments: [now, now, id]
+                        arguments: [now, now, result, id]
                     )
                     try unblockDependents(taskId: id, in: db, now: now)
                     try rollUpParentStatus(childTaskId: id, in: db, now: now)

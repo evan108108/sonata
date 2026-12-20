@@ -253,7 +253,7 @@ case "${1:-help}" in
         echo "━━━ Task $local_id ━━━"
         _get "/api/task/get?id=$local_id" | jq -r '"Status: \(.status) | \(.title)"'
         echo "Subtasks:"
-        _get "/api/task/subtasks?parentTask=$local_id" | jq -r '.[] | "  \(if .status == "completed" then "✓" elif .status == "active" then "▶" elif .status == "failed" then "✗" else "○" end) \(.title) [\(.status)]"'
+        _get "/api/task/subtasks?parentId=$local_id" | jq -r '.[] | "  \(if .status == "completed" then "✓" elif .status == "active" then "▶" elif .status == "failed" then "✗" else "○" end) \(.title) [\(.status)]"'
         ;;
       audit)
         shift; _check_api
@@ -267,7 +267,7 @@ case "${1:-help}" in
       dispatch-all)
         shift; _check_api
         local_parent="$1"
-        _get "/api/task/subtasks?parentTask=$local_parent" | jq -r '.[] | select(.status == "pending") | ._id' | while read -r tid; do
+        _get "/api/task/subtasks?parentId=$local_parent" | jq -r '.[] | select(.status == "pending") | ._id' | while read -r tid; do
           _post "/api/task/activate" "{\"id\":\"$tid\"}" > /dev/null && echo "Dispatched: $tid"
         done
         ;;
