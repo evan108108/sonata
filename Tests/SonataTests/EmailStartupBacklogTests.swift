@@ -61,6 +61,13 @@ final class EmailStartupBacklogTests: XCTestCase {
             guard let m = mail.first(where: { $0.id == id }) else { throw EmailError.apiFailed("message", 404) }
             return m
         }
+        /// Every message, sent and received, newest first: AgentMail's listing.
+        func recent() -> [EmailMessageRef] {
+            mail.sorted { $0.sentMs > $1.sentMs }.map {
+                EmailMessageRef(messageId: $0.id, threadId: $0.threadId, from: $0.from,
+                                subject: "s-\($0.id)", timestamp: EmailStartupBacklogTests.iso($0.sentMs))
+            }
+        }
         func latestSender(threadId: String) -> String? {
             mail.filter { $0.threadId == threadId }.max { $0.sentMs < $1.sentMs }?.from
         }
@@ -70,6 +77,7 @@ final class EmailStartupBacklogTests: XCTestCase {
         let box: FakeMailbox
         var isConfigured: Bool { true }
         func listThreads(inbox: String) async throws -> [EmailThreadSummary] { try await box.threads() }
+        func listRecentMessages(inbox: String) async throws -> [EmailMessageRef] { await box.recent() }
         func fetchMessage(inbox: String, messageId: String) async throws -> EmailMessage {
             let m = try await box.message(messageId)
             return EmailMessage(from: m.from, subject: nil, body: "body", timestamp: EmailStartupBacklogTests.iso(m.sentMs))
@@ -427,6 +435,78 @@ final class EmailStartupBacklogTests: XCTestCase {
         let ids = try await dispatched(pool)
         XCTAssertEqual(ids, ["MISSED"])
         let s = try await status(pool, "ANCIENT")
+        XCTAssertEqual(s, "read")
+    }
+
+    // MARK: - Message reconciliation
+
+    /// 12/21 15:03:32Z: no webhook ever came for a message, and webhooks for
+    /// other mail kept the poller's thread listing quiet for 7.5 minutes.
+    func testLostWebhookIsCaughtInsideAnotherMessagesQuietWindow() async throws {
+        let pool = try await establishedPool()
+        let box = FakeMailbox([])
+        let h = handler(pool, box)
+        await h.prime()
+        await h.poll()
+        await box.deliver(Mail("LOST", sentMs: nowMs() - 3 * Self.minuteMs))
+        await h.ingestWebhookEmail(webhookRecord("HOOKED"), inbox: InboxConfig(address: Self.inbox, role: .sona))
+        await h.noteWebhookSeen(inbox: Self.inbox)
+        await h.poll()
+        let ids = try await dispatched(pool)
+        XCTAssertEqual(ids, ["HOOKED", "LOST"])
+    }
+
+    /// 12/21 14:19:56Z: the thread listing shows only the newest message, so
+    /// a re-send on the same thread hid the first one for good.
+    func testMessageCoveredByANewerOneOnItsThreadIsDispatched() async throws {
+        let pool = try await establishedPool()
+        let box = FakeMailbox([])
+        let h = handler(pool, box)
+        await h.prime()
+        await h.poll()
+        await box.deliver(Mail("FIRST", thread: "T", sentMs: nowMs() - 5 * Self.minuteMs))
+        await box.deliver(Mail("SECOND", thread: "T", sentMs: nowMs() - 3 * Self.minuteMs))
+        await h.poll()
+        let ids = try await dispatched(pool)
+        XCTAssertEqual(ids, ["FIRST", "SECOND"])
+        await h.poll()
+        let again = try await dispatched(pool)
+        XCTAssertEqual(again, ["FIRST", "SECOND"], "a later poll must not dispatch them again")
+    }
+
+    /// Inside the grace period the message's webhook may still be on its way.
+    func testReconcileLeavesAFreshMessageToItsWebhook() async throws {
+        let pool = try await establishedPool()
+        let box = FakeMailbox([])
+        let h = handler(pool, box)
+        await h.prime()
+        await h.poll()
+        await box.deliver(Mail("FRESH", thread: "T", sentMs: nowMs() - 30 * 1000))
+        await box.deliver(Mail("NEWEST", thread: "T", sentMs: nowMs() - 20 * 1000))
+        await h.ingestWebhookEmail(webhookRecord("NEWEST"), inbox: InboxConfig(address: Self.inbox, role: .sona))
+        await h.noteWebhookSeen(inbox: Self.inbox)
+        await h.poll()
+        let ids = try await dispatched(pool)
+        XCTAssertEqual(ids, ["NEWEST"])
+        let s = try await status(pool, "FRESH")
+        XCTAssertNil(s)
+    }
+
+    /// A worker already answered the thread after the missed message: store
+    /// it, don't send a second answer.
+    func testMissedMessageOnAThreadAnsweredSinceIsStoredAsRead() async throws {
+        let pool = try await establishedPool()
+        let box = FakeMailbox([])
+        let h = handler(pool, box)
+        await h.prime()
+        await h.poll()
+        await box.deliver(Mail("ASKED", thread: "T", sentMs: nowMs() - 8 * Self.minuteMs))
+        await box.deliver(Mail("ASKED-AGAIN", thread: "T", sentMs: nowMs() - 6 * Self.minuteMs))
+        await box.deliver(Mail("OUR-ANSWER", thread: "T", from: "Sona <\(Self.inbox)>", sentMs: nowMs() - 5 * Self.minuteMs))
+        await h.poll()
+        let ids = try await dispatched(pool)
+        XCTAssertEqual(ids, [])
+        let s = try await status(pool, "ASKED")
         XCTAssertEqual(s, "read")
     }
 

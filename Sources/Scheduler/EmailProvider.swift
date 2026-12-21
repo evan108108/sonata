@@ -17,6 +17,13 @@ protocol EmailProvider: Sendable {
     /// provider-agnostic shape. Throws on transport/auth failure.
     func listThreads(inbox: String) async throws -> [EmailThreadSummary]
 
+    /// The inbox's most recent messages, sent and received, newest first. The
+    /// poller's thread listing only shows each thread's NEWEST message, so a
+    /// received message that a later one covers on the same thread is invisible
+    /// there. This listing is how `poll()` finds those. Providers that can't list
+    /// messages return [] (the default), which leaves the thread pass as before.
+    func listRecentMessages(inbox: String) async throws -> [EmailMessageRef]
+
     /// A single message by id. Throws on transport/auth failure.
     func fetchMessage(inbox: String, messageId: String) async throws -> EmailMessage
 
@@ -45,6 +52,8 @@ protocol EmailProvider: Sendable {
 }
 
 extension EmailProvider {
+    func listRecentMessages(inbox: String) async throws -> [EmailMessageRef] { [] }
+
     func sendHTML(inbox: String, to: [String], subject: String, text: String, html: String) async throws {
         // Default: providers without HTML support degrade to plain text.
         try await send(inbox: inbox, to: to, subject: subject, text: text)
@@ -109,6 +118,17 @@ struct EmailThreadSummary: Sendable {
     let threadId: String
     let lastMessageId: String
     let subject: String?
+}
+
+/// One entry of a provider's recent-messages listing: enough to tell whether
+/// the message is ours, whether Sonata has it, and whether this inbox answered
+/// on its thread afterwards. The body is fetched separately when needed.
+struct EmailMessageRef: Sendable {
+    let messageId: String
+    let threadId: String
+    let from: String
+    let subject: String?
+    let timestamp: String?
 }
 
 /// Attachment metadata carried alongside a message. Metadata only — the bytes
@@ -242,6 +262,23 @@ struct AgentMailProvider: EmailProvider {
                 threadId: threadId,
                 lastMessageId: lastMessageId,
                 subject: thread["subject"] as? String
+            )
+        }
+    }
+
+    func listRecentMessages(inbox: String) async throws -> [EmailMessageRef] {
+        let json = try await getJSON("/inboxes/\(inbox)/messages?limit=50", endpointLabel: "messages")
+        guard let messages = json["messages"] as? [[String: Any]] else { return [] }
+        return messages.compactMap { m in
+            guard let messageId = (m["message_id"] ?? m["messageId"]) as? String,
+                  let threadId = (m["thread_id"] ?? m["threadId"]) as? String
+            else { return nil }
+            return EmailMessageRef(
+                messageId: messageId,
+                threadId: threadId,
+                from: m["from"] as? String ?? "",
+                subject: m["subject"] as? String,
+                timestamp: m["timestamp"] as? String
             )
         }
     }

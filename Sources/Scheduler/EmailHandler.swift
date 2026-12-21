@@ -17,6 +17,12 @@ actor EmailHandler {
     /// webhook path silently breaks, polling resumes after this window.
     static let webhookQuietWindowMs: Int64 = 5 * 60 * 1000
 
+    /// How long a received message may lack an email row before the poll's
+    /// message reconciliation ingests it. Inside this window the webhook for it
+    /// may still be on its way. A webhook only vouches for its own message, so
+    /// reconciliation runs every poll, quiet window or not.
+    static let reconcileGraceMs: Int64 = 2 * 60 * 1000
+
     /// How far before an inbox's last stored email the backlog check reaches.
     /// That email's `receivedAt` is when Sonata stored it, and another message
     /// can have been waiting since before then: for up to one webhook quiet
@@ -71,8 +77,8 @@ actor EmailHandler {
     private var currentInboxes: [InboxConfig] = []
 
     /// Per-inbox wall-clock of the last successful webhook ingest. Inboxes the
-    /// webhook path fed within `webhookQuietWindowMs` are skipped by `poll()`
-    /// — the poller is the backstop there, not the primary.
+    /// webhook path fed within `webhookQuietWindowMs` skip the poll's thread
+    /// listing. Message reconciliation still runs for them.
     private var lastWebhookAtMs: [String: Int64] = [:]
 
     /// Whether a session is currently connected and able to consume a channel
@@ -163,15 +169,14 @@ actor EmailHandler {
         var pendingApprovalByInbox: [String: [EmailRecord]] = [:]
 
         for inbox in currentInboxes {
-            // A webhook delivery fed this inbox within the quiet window —
-            // polling it now is redundant; skip until the window lapses.
-            // Not before the first listing, though: a webhook only vouches for
-            // its own message, not for mail that arrived while Sonata was down.
+            // A webhook delivery fed this inbox within the quiet window, so the
+            // thread listing is skipped until the window lapses. Not before the
+            // first listing, though: a webhook only vouches for its own message,
+            // not for mail that arrived while Sonata was down. For the same
+            // reason the message reconciliation below runs either way.
             let isFirstListing = backlogIds[inbox.address] == nil
-            if !isFirstListing,
-               nowMs() - (lastWebhookAtMs[inbox.address] ?? 0) < Self.webhookQuietWindowMs {
-                continue
-            }
+            let webhookQuiet = !isFirstListing
+                && nowMs() - (lastWebhookAtMs[inbox.address] ?? 0) < Self.webhookQuietWindowMs
             let provider = resolver.provider(for: inbox)
             guard provider.isConfigured else {
                 logger.info("EmailHandler: skipping \(inbox.address) — provider '\(inbox.provider)' not configured")
@@ -184,7 +189,7 @@ actor EmailHandler {
             var recovered = 0
             var history = 0
             do {
-                let threads = try await provider.listThreads(inbox: inbox.address)
+                let threads = webhookQuiet ? [] : try await provider.listThreads(inbox: inbox.address)
                 if isFirstListing {
                     backlogIds[inbox.address] = Set(threads.map(\.lastMessageId))
                 }
@@ -270,6 +275,15 @@ actor EmailHandler {
             if listedForFirstTime || recovered + history > 0 {
                 logger.info("EmailHandler: \(inbox.address) backlog — \(recovered) email(s) arrived while Sonata was not receiving, \(history) older one(s) stored as read")
             }
+
+            // Until the first thread listing succeeds, the backlog rule owns
+            // everything waiting in the inbox.
+            if backlogIds[inbox.address] != nil {
+                let found = await reconcileRecentMessages(
+                    inbox: inbox, provider: provider, cutoffMs: cutoffMs)
+                newEmailsByInbox[inbox.address, default: []].append(contentsOf: found.allowed)
+                pendingApprovalByInbox[inbox.address, default: []].append(contentsOf: found.pending)
+            }
         }
 
         // Every cycle: sweep any emails that got stuck as 'unread' — either
@@ -324,6 +338,93 @@ actor EmailHandler {
         let afterApproval = await routeApprovalReplies(afterOwned)
         guard !afterApproval.isEmpty else { return }
         await processNewEmails(afterApproval, inbox: inbox)
+    }
+
+    // MARK: - Message Reconciliation
+
+    /// Find received messages that have no email row and ingest them. The
+    /// thread listing shows only each thread's newest message, and webhooks
+    /// can be lost, so without this a message is missed when its webhook never
+    /// comes and a newer message lands on its thread before the poll looks.
+    /// (12/21: Evan's 14:19:56Z email was covered by his own re-send four
+    /// minutes later and never stored; his 15:03:32Z one had no webhook and
+    /// waited 7.5 minutes behind other mail's quiet window.)
+    ///
+    /// Skips this inbox's own sends, mail no newer than the backlog cutoff,
+    /// ids the backlog pass still owns, and anything younger than
+    /// `reconcileGraceMs`. A message whose thread this inbox answered after it
+    /// arrived is stored as read, not dispatched: a worker already saw the
+    /// thread, and a second answer would duplicate the first.
+    private func reconcileRecentMessages(
+        inbox: InboxConfig, provider: EmailProvider, cutoffMs: Int64
+    ) async -> (allowed: [EmailRecord], pending: [EmailRecord]) {
+        var allowed: [EmailRecord] = []
+        var pending: [EmailRecord] = []
+        let refs: [EmailMessageRef]
+        do {
+            refs = try await provider.listRecentMessages(inbox: inbox.address)
+        } catch {
+            logger.error("EmailHandler reconcile: listing \(inbox.address) failed: \(error)")
+            return ([], [])
+        }
+        let now = nowMs()
+        for ref in refs {
+            if ref.from.contains(inbox.address) { continue }
+            if knownEmailIds.contains(ref.messageId) { continue }
+            if backlogIds[inbox.address]?.contains(ref.messageId) == true { continue }
+            guard let sentMs = Self.epochMs(fromISO8601: ref.timestamp),
+                  sentMs > cutoffMs, now - sentMs >= Self.reconcileGraceMs else { continue }
+            do {
+                if try await isStored(messageId: ref.messageId) {
+                    knownEmailIds.insert(ref.messageId)
+                    continue
+                }
+                let message = try await provider.fetchMessage(
+                    inbox: inbox.address, messageId: ref.messageId)
+                // Claim it: a webhook or the thread pass can have taken it
+                // during the awaits above.
+                guard knownEmailIds.insert(ref.messageId).inserted else { continue }
+
+                let record = EmailRecord(
+                    messageId: ref.messageId,
+                    threadId: ref.threadId,
+                    from: message.from.isEmpty ? ref.from : message.from,
+                    subject: ref.subject ?? message.subject ?? "",
+                    body: message.body,
+                    timestamp: message.timestamp ?? ref.timestamp ?? ISO8601DateFormatter().string(from: Date()),
+                    inboxAddress: inbox.address,
+                    attachments: message.attachments
+                )
+                let answeredSince = refs.contains { other in
+                    other.threadId == ref.threadId
+                        && other.from.contains(inbox.address)
+                        && (Self.epochMs(fromISO8601: other.timestamp) ?? 0) > sentMs
+                }
+                if answeredSince {
+                    logger.warning("EmailHandler reconcile: \(ref.messageId) from \(ref.from) (\(ref.timestamp ?? "?")) had no email row; its thread was answered since, so it is stored as read, not dispatched")
+                    try? await storeEmail(record, status: "read")
+                    continue
+                }
+                logger.warning("EmailHandler reconcile: \(ref.messageId) from \(ref.from) (\(ref.timestamp ?? "?")) had no email row after \((now - sentMs) / 1000)s; ingesting it")
+
+                let fromAddr = Self.extractEmailAddress(from: record.from).lowercased()
+                let decision = await classifySender(
+                    fromAddr: fromAddr, inboxAddrLower: inbox.address.lowercased())
+                switch decision {
+                case .blocked:
+                    logger.info("EmailHandler: dropped \(ref.messageId) — sender \(fromAddr) is blocked")
+                    try? await storeEmail(record, status: "approval_rejected")
+                case .pending:
+                    try? await storeEmail(record, status: "pending_approval")
+                    pending.append(record)
+                case .allowed:
+                    allowed.append(record)
+                }
+            } catch {
+                logger.error("EmailHandler reconcile: \(ref.messageId) in \(inbox.address): \(error)")
+            }
+        }
+        return (allowed, pending)
     }
 
     // MARK: - Startup Backlog
