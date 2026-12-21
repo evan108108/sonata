@@ -160,6 +160,13 @@ public actor SchedulerActor {
     /// Staleness threshold: jobs older than this are skipped on startup (1 hour).
     private static let staleThresholdSeconds: TimeInterval = 3600
 
+    /// A ONE-TIME calendar event this far overdue at load is retired (disabled, owner
+    /// emailed) instead of fired. Under it, an overdue one-shot fires late: it has no
+    /// next firing to fall back on. Same window as `TaskDispatcher.oneShotTaskMaxStalenessMs`.
+    /// Before 12/21 this was the 1-hour `staleThresholdSeconds`, and the skipped event
+    /// stayed enabled and was skipped again on every load, with only a log line.
+    static let oneShotLoadWindowSeconds: TimeInterval = TimeInterval(TaskDispatcher.oneShotTaskMaxStalenessMs / 1000)
+
     // MARK: - Init
 
     init(dbPool: DatabasePool, logger: Logger? = nil) {
@@ -290,8 +297,9 @@ public actor SchedulerActor {
     /// Load enabled calendarEvents and scheduledJobs from SQLite into the queue.
     /// Applies stale job detection: jobs >1 hour overdue are skipped (one-shot) or advanced (recurring).
     private func loadJobs() async throws {
+        await retireOverdueOneShots(now: Date())
         let now = Date()
-        let staleThreshold = now.addingTimeInterval(-Self.staleThresholdSeconds)
+        let staleThreshold = now.addingTimeInterval(-Self.oneShotLoadWindowSeconds)
 
         // Load calendar events
         let logger = self.logger
@@ -338,11 +346,12 @@ public actor SchedulerActor {
                     // Recurring: compute next fire directly
                     nextFire = CronParser.nextFire(for: schedule, after: now)
                 } else if nextFire < staleThreshold && (createdAt.map { $0 < staleThreshold } ?? true) {
-                    // One-shot, fire time AND creation both >1h past — drop as stale
+                    // One-shot, fire time AND creation both past the window. retireOverdueOneShots
+                    // has normally disabled it already; this is the fallback if that write failed.
                     logger.warning("Skipping stale calendar event \(id) (\"\(title)\"): scheduledAt=\(scheduledAt), createdAt=\(createdAt.map { "\($0)" } ?? "nil")")
                     return nil
                 } else if nextFire <= now {
-                    // Recently due (within 1h) OR freshly created with past scheduledAt — fire soon
+                    // Due within the window OR freshly created with past scheduledAt — fire now, late
                     nextFire = now.addingTimeInterval(1)
                 }
 
@@ -391,7 +400,7 @@ public actor SchedulerActor {
                     if nextFire <= now, let schedule = CronParser.parse(scheduleStr) {
                         // Use nextFire() directly — avoids slow loop for cron schedules
                         nextFire = CronParser.nextFire(for: schedule, after: now)
-                    } else if nextFire < staleThreshold {
+                    } else if nextFire < now.addingTimeInterval(-Self.staleThresholdSeconds) {
                         // Stale one-shot scheduled job — skip
                         return nil
                     }
@@ -444,6 +453,45 @@ public actor SchedulerActor {
         if staleCount > 0 {
             logger.info("Scheduler: skipped \(staleCount) stale jobs, scheduling \(queue.count) active jobs")
         }
+    }
+
+    /// Disables one-time calendar events that are more than `oneShotLoadWindowSeconds`
+    /// overdue and emails the owner once, so a dropped one-shot is never silent.
+    /// Returns the retired ids (for tests).
+    @discardableResult
+    func retireOverdueOneShots(now: Date, emailProvider: EmailProvider = AgentMailProvider()) async -> [String] {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let cutoffMs = nowMs - Int64(Self.oneShotLoadWindowSeconds * 1000)
+        let retired: [LateScheduledJob]
+        do {
+            retired = try await dbPool.write { db -> [LateScheduledJob] in
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT id, title, scheduledAt, createdAt, recurrence FROM calendarEvents
+                    WHERE enabled = 1 AND scheduledAt < ? AND createdAt < ?
+                """, arguments: [cutoffMs, cutoffMs])
+                var out: [LateScheduledJob] = []
+                for row in rows where ScheduledWorkAlert.isOneShot(recurrence: row["recurrence"] as String?) {
+                    let id = row["id"] as String
+                    let due = row["scheduledAt"] as Int64
+                    try db.execute(sql: """
+                        UPDATE calendarEvents SET enabled = 0, lastResult = ?, updatedAt = ? WHERE id = ?
+                    """, arguments: ["retired unrun: \((nowMs - due) / 3_600_000)h overdue when Sonata loaded it", nowMs, id])
+                    out.append(LateScheduledJob(taskId: id, title: row["title"] as String? ?? id,
+                                                dueAtMs: due, atMs: nowMs, sleptMs: nil))
+                }
+                return out
+            }
+        } catch {
+            logger.error("Overdue one-shot retirement failed: \(error.localizedDescription)")
+            return []
+        }
+        guard !retired.isEmpty else { return [] }
+        for job in retired { logger.warning("Retired overdue one-time calendar event \"\(job.title.prefix(60))\" — owner emailed") }
+        let msg = ScheduledWorkAlert.droppedMessage(
+            retired,
+            lead: "Sonata found \(retired.count == 1 ? "a one-time calendar job" : "\(retired.count) one-time calendar jobs") more than \(ScheduledWorkAlert.humanDuration(ms: Int64(Self.oneShotLoadWindowSeconds * 1000))) overdue when it loaded its schedule, so it switched \(retired.count == 1 ? "it" : "them") off without running. Sonata was probably not running at the due time.")
+        await OwnerAlertMailer(dbPool: dbPool, emailProvider: emailProvider).send(subject: msg.subject, text: msg.text, logger: logger)
+        return retired.map(\.taskId)
     }
 
     // MARK: - Main Loop

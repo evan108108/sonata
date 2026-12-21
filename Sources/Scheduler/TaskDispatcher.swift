@@ -15,6 +15,9 @@ actor TaskDispatcher {
     private let channelServer: SonataChannelServer
     private var isRunning = false
     private var activeTasks: Set<String> = []  // task IDs currently being executed
+    /// Sleep seen from inside the process; see `SleepLedger`.
+    private var sleepLedger = SleepLedger()
+    private let ownerMailer: OwnerAlertMailer
 
     /// Extra pending tasks read past the idle-worker count each poll. A task
     /// that excludes the only idle workers (`DispatchExclusion`) fails to
@@ -31,8 +34,9 @@ actor TaskDispatcher {
     /// from what poll() actually selects.
     static let routableAssigneeSQL = "(t.assignedTo = 'scheduler' OR t.assignedTo IS NULL OR t.assignedTo = '')"
 
-    init(dbPool: DatabasePool) {
+    init(dbPool: DatabasePool, emailProvider: EmailProvider = AgentMailProvider()) {
         self.dbPool = dbPool
+        self.ownerMailer = OwnerAlertMailer(dbPool: dbPool, emailProvider: emailProvider)
         self.channelServer = SonataChannelServer(dbPool: dbPool)
         var logger = Logger(label: "sonata.dispatcher")
         logger.logLevel = .info
@@ -73,6 +77,17 @@ actor TaskDispatcher {
     /// dropping a late run is strictly better than running it against a moved world.
     private static let scheduledTaskMaxStalenessMs: Int64 = 2 * 60 * 60 * 1000  // 2 hours
 
+    /// The same window for a ONE-TIME calendar job. A one-shot has no next firing to
+    /// do the work: the scheduler disables it once it fires, so dropping its task
+    /// loses the work for good. It runs late instead (with an email saying so; see
+    /// `ScheduledWorkAlert.lateMessage`), and is dropped only after a full day,
+    /// with an email saying it was dropped.
+    ///
+    /// 12/21: Scout's weekly restart (calendar 1e36af0a) fired in a 2-second dark
+    /// wake while Evan's Mac slept with the lid closed. The 2-hour window dropped
+    /// it, silently, in the next dark wake, and Scout stayed off for 11.5 hours.
+    static let oneShotTaskMaxStalenessMs: Int64 = 24 * 60 * 60 * 1000  // 24 hours
+
     /// How long a session-created task can sit `pending` before it's auto-cancelled.
     ///
     /// Sona sessions (source='sonata') and pool workers (source='sonata-worker')
@@ -93,31 +108,99 @@ actor TaskDispatcher {
     /// one from executing long after the fact.
     private func expireStaleScheduledTasks() async {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let dropped = await expireStaleScheduledTasks(nowMs: now)
+        guard !dropped.isEmpty else { return }
+        let msg = ScheduledWorkAlert.droppedMessage(dropped, windowMs: Self.oneShotTaskMaxStalenessMs)
+        await ownerMailer.send(subject: msg.subject, text: msg.text, logger: logger)
+    }
+
+    /// Cancels scheduled tasks past their window and returns the ONE-TIME jobs among
+    /// them, which the caller reports. A recurring run past 2h is dropped quietly, as
+    /// before: its next firing does the work (17 such drops in the 30 days to 12/21).
+    func expireStaleScheduledTasks(nowMs now: Int64) async -> [LateScheduledJob] {
         let cutoff = now - Self.scheduledTaskMaxStalenessMs
+        let ledger = sleepLedger
         do {
-            try await dbPool.write { [logger] db in
+            return try await dbPool.write { [logger] db -> [LateScheduledJob] in
                 let stale = try Row.fetchAll(db, sql: """
-                    SELECT id, title, createdAt FROM tasks
-                    WHERE status = 'pending' AND source = 'scheduler' AND createdAt < ?
+                    SELECT t.id AS id, t.title AS title, t.createdAt AS createdAt,
+                           c.id AS calendarId, c.recurrence AS recurrence,
+                           c.scheduledAt AS dueAt, c.createdAt AS calendarCreatedAt
+                    FROM tasks t
+                    LEFT JOIN calendarEvents c ON c.id = t.sourceRef
+                    WHERE t.status = 'pending' AND t.source = 'scheduler' AND t.createdAt < ?
                 """, arguments: [cutoff])
 
+                var dropped: [LateScheduledJob] = []
                 for row in stale {
                     let taskId = row["id"] as! String
                     let title = row["title"] as? String ?? taskId
-                    let ageMin = ((now - (row["createdAt"] as? Int64 ?? now)) / 60_000)
+                    let createdAt = row["createdAt"] as? Int64 ?? now
+                    let isOneShot = (row["calendarId"] as String?) != nil
+                        && ScheduledWorkAlert.isOneShot(recurrence: row["recurrence"] as String?)
+                    if isOneShot && createdAt >= now - Self.oneShotTaskMaxStalenessMs { continue }
+                    let ageMin = (now - createdAt) / 60_000
                     try db.execute(sql: """
                         UPDATE tasks SET status = 'cancelled', lastError = ?, updatedAt = ?
                         WHERE id = ?
                     """, arguments: ["expired: undispatched for \(ageMin)m, past the scheduled-task staleness window", now, taskId])
-                    logger.warning("Expired stale scheduled task \"\(title.prefix(60))\" (\(taskId)) — \(ageMin)m old, never dispatched")
+                    logger.warning("Expired stale scheduled task \"\(title.prefix(60))\" (\(taskId)) — \(ageMin)m old, never dispatched\(isOneShot ? " (one-time job; owner emailed)" : "")")
+                    if isOneShot {
+                        let due = Self.dueAt(scheduledAt: row["dueAt"], calendarCreatedAt: row["calendarCreatedAt"], fallback: createdAt)
+                        dropped.append(LateScheduledJob(
+                            taskId: taskId, title: title, dueAtMs: due, atMs: now,
+                            sleptMs: ledger.isObserving ? ledger.sleptMs(fromMs: due, toMs: now) : nil))
+                    }
                 }
                 if !stale.isEmpty {
                     logger.warning("Expired \(stale.count) stale scheduled task(s) — a cron run that missed its window is dropped, not run late")
                 }
+                return dropped
             }
         } catch {
             logger.error("Stale scheduled-task expiry failed: \(error.localizedDescription)")
+            return []
         }
+    }
+
+    /// When a one-time calendar job was due: its scheduledAt, or its creation time when
+    /// it was created already overdue (that one is only as late as the creation).
+    static func dueAt(scheduledAt: Int64?, calendarCreatedAt: Int64?, fallback: Int64) -> Int64 {
+        guard let scheduledAt else { return fallback }
+        return max(scheduledAt, calendarCreatedAt ?? scheduledAt)
+    }
+
+    /// The one-time calendar jobs among `taskIds` that were handed to a worker more
+    /// than `ScheduledWorkAlert.lateThresholdMs` after they were due. Measured from
+    /// the calendar time, not the task's creation, because a Mac that sleeps through
+    /// the due time also fires the job late, and then dispatches it at once.
+    func lateOneShotJobs(taskIds: [String], dispatchedAtMs: Int64) async -> [LateScheduledJob] {
+        guard !taskIds.isEmpty else { return [] }
+        let ledger = sleepLedger
+        let rows: [Row] = (try? await dbPool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT t.id AS id, t.title AS title, t.createdAt AS createdAt, c.recurrence AS recurrence,
+                       c.scheduledAt AS dueAt, c.createdAt AS calendarCreatedAt
+                FROM tasks t JOIN calendarEvents c ON c.id = t.sourceRef
+                WHERE t.source = 'scheduler' AND t.id IN (\(taskIds.map { _ in "?" }.joined(separator: ",")))
+            """, arguments: StatementArguments(taskIds))
+        }) ?? []
+        return rows.compactMap { row in
+            guard ScheduledWorkAlert.isOneShot(recurrence: row["recurrence"] as String?),
+                  let createdAt = row["createdAt"] as Int64?
+            else { return nil }
+            let due = Self.dueAt(scheduledAt: row["dueAt"], calendarCreatedAt: row["calendarCreatedAt"], fallback: createdAt)
+            guard dispatchedAtMs - due > ScheduledWorkAlert.lateThresholdMs else { return nil }
+            let id = row["id"] as String
+            return LateScheduledJob(
+                taskId: id, title: row["title"] as String? ?? id, dueAtMs: due, atMs: dispatchedAtMs,
+                sleptMs: ledger.isObserving ? ledger.sleptMs(fromMs: due, toMs: dispatchedAtMs) : nil)
+        }
+    }
+
+    /// Feeds the sleep ledger; exposed so tests can replay a sleep.
+    func observeClock(wallMs: Int64, uptimeMs: Int64) {
+        sleepLedger.observe(wallMs: wallMs, uptimeMs: uptimeMs)
     }
 
     /// Auto-cancel session-created pending tasks that have been untouched past
@@ -159,6 +242,9 @@ actor TaskDispatcher {
     }
 
     private func poll() async throws {
+        observeClock(wallMs: Int64(Date().timeIntervalSince1970 * 1000),
+                     uptimeMs: Int64(ProcessInfo.processInfo.systemUptime * 1000))
+
         // Drop cron runs that missed their window BEFORE looking for workers — this
         // must run even when no worker is idle, since that is exactly the condition
         // that lets the backlog build.
@@ -216,10 +302,23 @@ actor TaskDispatcher {
         // Stop once every idle slot is filled: the look-ahead rows exist only
         // to stand in for tasks that could not take any idle worker.
         var dispatched = 0
+        var dispatchedIds: [String] = []
         for task in tasks {
             guard dispatched < slotsAvailable else { break }
             guard !activeTasks.contains(task.id) else { continue }
-            if await dispatch(task, dispatchCycle: dispatchCycle) { dispatched += 1 }
+            if await dispatch(task, dispatchCycle: dispatchCycle) {
+                dispatched += 1
+                dispatchedIds.append(task.id)
+            }
+        }
+
+        // A one-time job that ran late gets one email, sent after the handoff so
+        // the work itself is never held up by the mail.
+        let late = await lateOneShotJobs(taskIds: dispatchedIds,
+                                         dispatchedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        if !late.isEmpty {
+            let msg = ScheduledWorkAlert.lateMessage(late)
+            await ownerMailer.send(subject: msg.subject, text: msg.text, logger: logger)
         }
     }
 
