@@ -507,6 +507,18 @@ func ensureBundledHooks() {
             timeoutSeconds: 8,
             matcher: "mcp__agentmail__reply_to_message|mcp__sonata-bridge__email_reply"
         ),
+        // Blocks git reset --hard, clean -f, checkout [--] . and restore . only
+        // when the target repo has uncommitted work the command would destroy.
+        // prStar workspaces, linked worktrees, /tmp and /var/folders always pass;
+        // an unresolved repo passes and is logged. Built 12/19 after the 12/15
+        // reset in ~/memory wiped three uncommitted guard hooks. Evan approved
+        // the install on 2026-12-21 in a direct session answer (worker-6438843711).
+        HookInstall(
+            filename: "pre-tool-use-git-destroy-guardrail.js",
+            event: "PreToolUse",
+            timeoutSeconds: 5,
+            matcher: "Bash"
+        ),
     ]
 
     // Hooks we've shipped in the past and now want removed from users'

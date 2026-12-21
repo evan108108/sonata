@@ -42,8 +42,8 @@
  * throwaway folders or folders since deleted. The only one in a shared checkout
  * was the 12/15 reset itself. Transcripts do not show whether a tree was dirty.
  *
- * NOT INSTALLED YET. It goes live when SonataApp.swift ensureBundledHooks lists
- * it (PreToolUse, matcher "Bash", 5s) and Sonata is deployed. That needs Evan's OK.
+ * INSTALLED 2026-12-21 (Evan's OK): SonataApp.swift ensureBundledHooks lists it
+ * (PreToolUse, matcher "Bash", 5s), so a deploy installs it.
  */
 
 "use strict";
