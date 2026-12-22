@@ -89,7 +89,7 @@ let taskActions: [SonataAction] = [
             ActionParam("source", .string, required: true, description: "Source system"),
             ActionParam("sourceRef", .string, description: "External source reference"),
             ActionParam("tags", .stringArray, description: "Tags"),
-            ActionParam("assignedTo", .string, description: "Assignee"),
+            ActionParam("assignedTo", .string, description: "Leave unset (or 'scheduler'): the dispatcher picks its own idle worker. Any other value is set to 'scheduler' and the response carries a warning."),
             ActionParam("dueAt", .integer, description: "Due timestamp (epoch ms)"),
             ActionParam("maxRetries", .integer, description: "Max retries"),
             ActionParam("tools", .stringArray, description: "Allowed tools"),
@@ -121,7 +121,10 @@ let taskActions: [SonataAction] = [
             let project = ctx.params.string("project")
             let parentTask = ctx.params.string("parentTask")
             let sourceRef = ctx.params.string("sourceRef")
-            let assignedTo = ctx.params.string("assignedTo")
+            let (assignedTo, assigneeWarning) = TaskDispatcher.routableAssignee(ctx.params.string("assignedTo"))
+            if let assigneeWarning {
+                FileHandle.standardError.write(Data("[mem_task_create] \(assigneeWarning) (task \"\(title)\", source \(source))\n".utf8))
+            }
             let dueAt = ctx.params.int("dueAt").map { Int64($0) }
             let maxRetries = ctx.params.int("maxRetries")
             let metadata = ctx.params.string("metadata")
@@ -191,7 +194,7 @@ let taskActions: [SonataAction] = [
                 throw ActionError.database(error.localizedDescription)
             }
 
-            return StoreResponse(id: id)
+            return StoreResponse(id: id, warnings: assigneeWarning.map { [$0] })
         }
     ),
 
@@ -414,7 +417,13 @@ let taskActions: [SonataAction] = [
             if let v = ctx.params.string("result")      { setClauses.append("result = ?");      args.append(v) }
             if let v = ctx.params.stringArray("outputFiles") { setClauses.append("outputFiles = ?"); args.append(encodeJSONStringArray(v)) }
             if let v = ctx.params.stringArray("tags")        { setClauses.append("tags = ?");        args.append(encodeTags(v)) }
-            if let v = ctx.params.string("assignedTo")  { setClauses.append("assignedTo = ?");  args.append(v) }
+            // Same coerce as mem_task_create: a patch must not re-park a task
+            // on an assignee poll() never serves.
+            let (patchedAssignee, assigneeWarning) = TaskDispatcher.routableAssignee(ctx.params.string("assignedTo"))
+            if let v = patchedAssignee { setClauses.append("assignedTo = ?");  args.append(v) }
+            if let assigneeWarning {
+                FileHandle.standardError.write(Data("[mem_task_patch] \(assigneeWarning) (task \(id))\n".utf8))
+            }
             if let v = ctx.params.int("dueAt")          { setClauses.append("dueAt = ?");       args.append(Int64(v)) }
             // startedAt is an epoch-ms timestamp; 0 or negative is never a real
             // start time. The supervisor's orphan-recovery procedure ("set
@@ -494,7 +503,7 @@ let taskActions: [SonataAction] = [
                     taskId: id, oldStatus: oldStatus, newStatus: newStatus, dbPool: ctx.dbPool
                 )
             }
-            return PatchResponse(id: id)
+            return PatchResponse(id: id, warnings: assigneeWarning.map { [$0] })
         }
     ),
 

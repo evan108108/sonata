@@ -34,6 +34,26 @@ actor TaskDispatcher {
     /// from what poll() actually selects.
     static let routableAssigneeSQL = "(t.assignedTo = 'scheduler' OR t.assignedTo IS NULL OR t.assignedTo = '')"
 
+    /// The non-NULL `assignedTo` values `routableAssigneeSQL` admits. Kept
+    /// next to it so the write-time coerce below can't drift from poll().
+    static let routableAssigneeValues: Set<String> = ["scheduler", ""]
+
+    /// The value poll() can serve, for an `assignedTo` a caller asked for.
+    ///
+    /// Unset, '' and 'scheduler' pass through. Anything else (a label such as
+    /// "scoutleader", a sessionLabel, a workerId, a webhook `workerPool`)
+    /// would park the task pending forever, so it becomes 'scheduler' and the
+    /// caller gets a warning naming what it sent. A workerId is coerced too:
+    /// nothing routes a task to a named worker. Workers kept filing tasks
+    /// with assignedTo='scoutleader' (2 on 12/21-22, 4 on 12/14-15), each
+    /// caught only by the orphanedAssignee alarm 6h later.
+    static func routableAssignee(_ requested: String?) -> (value: String?, warning: String?) {
+        guard let requested, !routableAssigneeValues.contains(requested) else {
+            return (requested, nil)
+        }
+        return ("scheduler", "assignedTo '\(requested)' is not routable: the dispatcher serves only 'scheduler', '' or unset, and picks its own idle worker (there is no per-worker or named-pool routing). It was set to 'scheduler'. Leave assignedTo out next time.")
+    }
+
     init(dbPool: DatabasePool, emailProvider: EmailProvider = AgentMailProvider()) {
         self.dbPool = dbPool
         self.ownerMailer = OwnerAlertMailer(dbPool: dbPool, emailProvider: emailProvider)
