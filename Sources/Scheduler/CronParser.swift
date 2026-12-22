@@ -186,6 +186,28 @@ enum CronParser {
         }
     }
 
+    /// Compute the fire after the one that was due at `due`, now that it has been
+    /// taken (run, or skipped as overdue) at `now`.
+    ///
+    /// An interval keeps its grid: the result is `due + k * interval` for the
+    /// smallest k that lands strictly after `now`. A run that was late, or that ran
+    /// long, therefore neither moves the schedule nor creeps it later, and missed
+    /// slots are skipped rather than fired in a burst. (12/22: Scout's four interval
+    /// jobs, due 02:02Z, ran on wake at 13:34Z and re-anchored to 13:34Z + interval.)
+    /// A `due` still in the future (a manual trigger ahead of its slot) is kept.
+    /// Every other schedule kind is already anchored to the clock, so it is the
+    /// next match after `now`.
+    static func nextFire(for schedule: Schedule, due: Date, now: Date) -> Date {
+        guard case .interval(let seconds) = schedule, seconds > 0 else {
+            return nextFire(for: schedule, after: now)
+        }
+        if due > now { return due }
+        let missed = (now.timeIntervalSince(due) / seconds).rounded(.down)
+        var next = due.addingTimeInterval((missed + 1) * seconds)
+        while next <= now { next = next.addingTimeInterval(seconds) }
+        return next
+    }
+
     /// Compute the recurrence interval in seconds for advancing stale jobs.
     static func recurrenceInterval(for schedule: Schedule) -> TimeInterval {
         switch schedule {

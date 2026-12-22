@@ -233,20 +233,23 @@ public actor SchedulerActor {
         do {
             // Try scheduledJobs first
             let row: Row? = try dbPool.read { db in
-                try Row.fetchOne(db, sql: "SELECT id, name, schedule, command, notifyTarget FROM scheduledJobs WHERE id = ?", arguments: [jobId])
+                try Row.fetchOne(db, sql: "SELECT id, name, schedule, command, notifyTarget, nextRunAt FROM scheduledJobs WHERE id = ?", arguments: [jobId])
             }
             if let row = row, let id = row["id"] as? String,
                let command = row["command"] as? String {
                 let name = row["name"] as? String ?? id
                 let notifyTarget = row["notifyTarget"] as? String
-                let entry = ScheduledEntry(id: id, name: name, jobType: .shell, nextFireTime: Date(), payload: .shellCommand(command: command), notifyTarget: notifyTarget)
+                // Keep its slot as the due time, so the requeue after this run stays
+                // on the job's grid instead of re-anchoring an interval to now.
+                let due = Self.storedFireTime(ms: row["nextRunAt"] as? Double)
+                let entry = ScheduledEntry(id: id, name: name, jobType: .shell, nextFireTime: due, payload: .shellCommand(command: command), notifyTarget: notifyTarget)
                 logger.info("Triggering job \"\(name)\" immediately (loaded from DB)")
                 await fireJob(entry: entry, source: .scheduledJob)
                 return
             }
             // Try calendarEvents
             let calRow: Row? = try dbPool.read { db in
-                try Row.fetchOne(db, sql: "SELECT id, title, prompt, taskType, workingDir, model, maxTurns, notifyTarget, checkCommand, checkTimeoutSec, checkExpect FROM calendarEvents WHERE id = ?", arguments: [jobId])
+                try Row.fetchOne(db, sql: "SELECT id, title, prompt, taskType, workingDir, model, maxTurns, notifyTarget, checkCommand, checkTimeoutSec, checkExpect, scheduledAt FROM calendarEvents WHERE id = ?", arguments: [jobId])
             }
             if let row = calRow, let id = row["id"] as? String {
                 let title = row["title"] as? String ?? id
@@ -260,7 +263,8 @@ public actor SchedulerActor {
                     timeoutSec: row["checkTimeoutSec"] as? Int,
                     expect: row["checkExpect"] as? String)
                 let payload: ScheduledEntry.JobPayload = .claude(prompt: prompt, workingDir: workingDir, model: model, maxTurns: maxTurns)
-                let entry = ScheduledEntry(id: id, name: title, jobType: .spawnClaude, nextFireTime: Date(), payload: payload, notifyTarget: notifyTarget, check: check)
+                let due = Self.storedFireTime(ms: (row["scheduledAt"] as? Int64).map(Double.init))
+                let entry = ScheduledEntry(id: id, name: title, jobType: .spawnClaude, nextFireTime: due, payload: payload, notifyTarget: notifyTarget, check: check)
                 logger.info("Triggering calendar event \"\(title)\" immediately (loaded from DB)")
                 await fireJob(entry: entry, source: .calendarEvent)
                 return
@@ -269,6 +273,12 @@ public actor SchedulerActor {
         } catch {
             logger.error("triggerNow failed: \(error)")
         }
+    }
+
+    /// A stored fire time (ms since epoch) as a Date; now when the row has none.
+    static func storedFireTime(ms: Double?) -> Date {
+        guard let ms, ms > 0 else { return Date() }
+        return Date(timeIntervalSince1970: ms / 1000.0)
     }
 
     /// Reload all jobs from the database (e.g. after external edits via HTTP API).
@@ -343,8 +353,8 @@ public actor SchedulerActor {
                 // scheduledAt should still fire — it just hasn't been seen yet.
                 var nextFire = scheduledAt
                 if nextFire <= now, let rec = recurrence, let schedule = CronParser.parse(rec) {
-                    // Recurring: compute next fire directly
-                    nextFire = CronParser.nextFire(for: schedule, after: now)
+                    // Recurring: the next slot on its grid (an interval steps from scheduledAt)
+                    nextFire = CronParser.nextFire(for: schedule, due: scheduledAt, now: now)
                 } else if nextFire < staleThreshold && (createdAt.map { $0 < staleThreshold } ?? true) {
                     // One-shot, fire time AND creation both past the window. retireOverdueOneShots
                     // has normally disabled it already; this is the fallback if that write failed.
@@ -398,8 +408,8 @@ public actor SchedulerActor {
                 if let ts = nextRunAtRaw, ts > 0 {
                     nextFire = Date(timeIntervalSince1970: ts / 1000.0)
                     if nextFire <= now, let schedule = CronParser.parse(scheduleStr) {
-                        // Use nextFire() directly — avoids slow loop for cron schedules
-                        nextFire = CronParser.nextFire(for: schedule, after: now)
+                        // The next slot on its grid: an interval steps from nextRunAt, not now
+                        nextFire = CronParser.nextFire(for: schedule, due: nextFire, now: now)
                     } else if nextFire < now.addingTimeInterval(-Self.staleThresholdSeconds) {
                         // Stale one-shot scheduled job — skip
                         return nil
@@ -745,7 +755,9 @@ public actor SchedulerActor {
             return
         }
 
-        let nextFire = CronParser.nextFire(for: schedule, after: Date())
+        // Step from the fire that was due, not from now: for an interval, now is
+        // the run's end, and anchoring there moves the whole schedule.
+        let nextFire = CronParser.nextFire(for: schedule, due: entry.nextFireTime, now: Date())
         let newEntry = ScheduledEntry(
             id: entry.id,
             name: entry.name,

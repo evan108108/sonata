@@ -197,7 +197,7 @@ actor TaskDispatcher {
     func lateOneShotJobs(taskIds: [String], dispatchedAtMs: Int64) async -> [LateScheduledJob] {
         guard !taskIds.isEmpty else { return [] }
         let ledger = sleepLedger
-        let rows: [Row] = (try? await dbPool.read { db in
+        let rows: [Row] = (try? dbPool.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT t.id AS id, t.title AS title, t.createdAt AS createdAt, c.recurrence AS recurrence,
                        c.scheduledAt AS dueAt, c.createdAt AS calendarCreatedAt
