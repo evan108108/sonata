@@ -769,7 +769,8 @@ func sonataFileLog(_ line: String) {
 ///
 /// For each survivor: DELETE the row, then on MainActor call
 /// `WorkerManager.attemptSlotResurrection(sessionLabel:)` which respects
-/// `userRemovedLabels` and appends a fresh Worker into the slot.
+/// `userRemovedLabels` and the pool size, and appends a fresh Worker into
+/// the slot. A row above the pool size is still deleted, just not respawned.
 ///
 /// Why 90 min and not longer/shorter: 5-min escalation grace is the
 /// longest legitimate "transient offline" window we have. 90 min is
@@ -777,7 +778,14 @@ func sonataFileLog(_ line: String) {
 /// Shorter would flake on legitimate briefly-offline workers; longer
 /// would leave the pool below configured size for longer than the
 /// operator wants.
-private func resurrectAbandonedPoolSlots(dbPool: DatabasePool, logger: Logger) async {
+///
+/// `enumerate` and `resurrect` are injected by tests only.
+func resurrectAbandonedPoolSlots(
+    dbPool: DatabasePool,
+    logger: Logger,
+    enumerate: () async -> [GhostWorkerReaper.DetectedProcess]? = { await GhostWorkerReaper.enumerateWorkerProcesses() },
+    resurrect: @MainActor @Sendable (String) -> Bool = { WorkerManager.shared.attemptSlotResurrection(sessionLabel: $0) }
+) async {
     let cutoffMs = nowMs() - 90 * 60 * 1000
     struct StaleRow {
         let workerId: String
@@ -809,7 +817,7 @@ private func resurrectAbandonedPoolSlots(dbPool: DatabasePool, logger: Logger) a
     // worker — DO NOT delete or respawn. GhostWorkerReaper's periodic
     // run on the same cadence handles unregistered live processes; this
     // path is only for genuinely-dead workers.
-    guard let liveProcesses = await GhostWorkerReaper.enumerateWorkerProcesses() else {
+    guard let liveProcesses = await enumerate() else {
         logger.warning("resurrectAbandonedPoolSlots: process liveness unknown; deleting no rows this pass")
         return
     }
@@ -835,9 +843,7 @@ private func resurrectAbandonedPoolSlots(dbPool: DatabasePool, logger: Logger) a
             logger.warning("resurrectAbandonedPoolSlots: delete failed for \(row.workerId): \(error.localizedDescription)")
             continue
         }
-        let spawned = await MainActor.run {
-            WorkerManager.shared.attemptSlotResurrection(sessionLabel: row.sessionLabel)
-        }
+        let spawned = await resurrect(row.sessionLabel)
         logger.info("resurrectAbandonedPoolSlots: \(row.sessionLabel) workerId=\(row.workerId) — deleted stale row, spawned=\(spawned)")
     }
 }

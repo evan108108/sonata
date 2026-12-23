@@ -152,6 +152,21 @@ class WorkerManager: ObservableObject {
     /// the old process exits. Only Remove writes here.
     private var userRemovedLabels: Set<String> = []
 
+    /// Slots the user opened with an Add button since launch, i.e. on
+    /// purpose, even above `defaultWorkerCount`. Read by
+    /// `attemptSlotResurrection`, which otherwise leaves slots above the
+    /// count dead. Not persisted, for the same reason as
+    /// `userRemovedLabels`: after a restart the pool is 1...defaultWorkerCount.
+    private var userAddedLabels: Set<String> = []
+
+    private static let poolSlotPrefix = "sona-worker-"
+
+    /// N for `sona-worker-N`, nil for any other label.
+    static func poolSlotIndex(ofLabel label: String) -> Int? {
+        guard label.hasPrefix(poolSlotPrefix) else { return nil }
+        return Int(label.dropFirst(poolSlotPrefix.count))
+    }
+
     /// Default number of workers to spawn on launch — stored in UserDefaults.
     static var defaultWorkerCount: Int {
         get {
@@ -298,15 +313,38 @@ class WorkerManager: ObservableObject {
     /// should DELETE the stale DB row first, THEN call this to spawn a
     /// fresh replacement in the same slot.
     ///
+    /// Slots above the pool size are skipped too, unless the user Added
+    /// them since launch. `userRemovedLabels` is empty after a restart, so
+    /// without this the leftover rows of slots that were cut came back 90
+    /// minutes later, and maintainPoolSize never prunes above the target
+    /// (scout-cloud, 12/23: slots 5-7 of a 4-slot pool). A slot the user
+    /// Added is the case this path was built for (2026-07-15): nothing else
+    /// refills it when its worker dies.
+    ///
     /// Returns true if a new Worker was spawned. Returns false when the
-    /// slot was intentionally removed or a Worker with the same label
-    /// somehow already exists in the local array (defense against the
-    /// resurrection racing with a natural addWorker path).
+    /// slot was intentionally removed, is above the pool size, or a Worker
+    /// with the same label somehow already exists in the local array
+    /// (defense against the resurrection racing with a natural addWorker path).
+    ///
+    /// `target` defaults to the count maintainPoolSize plans with. Tests
+    /// pass it, and `spawn`, so that no process is started.
     @MainActor
     @discardableResult
-    func attemptSlotResurrection(sessionLabel: String) -> Bool {
+    func attemptSlotResurrection(
+        sessionLabel: String,
+        target: Int = WorkerManager.defaultWorkerCount,
+        spawn: ((String) -> Void)? = nil
+    ) -> Bool {
         if userRemovedLabels.contains(sessionLabel) {
             print("[resurrect] skipped \(sessionLabel) — in userRemovedLabels")
+            return false
+        }
+        guard let slot = WorkerManager.poolSlotIndex(ofLabel: sessionLabel) else {
+            print("[resurrect] skipped \(sessionLabel) — not a numbered pool slot")
+            return false
+        }
+        if slot > target && !userAddedLabels.contains(sessionLabel) {
+            print("[resurrect] skipped \(sessionLabel) — above pool size \(target)")
             return false
         }
         if workers.contains(where: { $0.label == sessionLabel }) {
@@ -314,7 +352,7 @@ class WorkerManager: ObservableObject {
             return false
         }
         print("[resurrect] spawning fresh worker into \(sessionLabel)")
-        addWorker(label: sessionLabel)
+        if let spawn { spawn(sessionLabel) } else { addWorker(label: sessionLabel) }
         return true
     }
 
@@ -516,17 +554,15 @@ class WorkerManager: ObservableObject {
         userRemovedLabels: Set<String> = []
     ) -> PoolMaintainPlan {
         guard target > 0 else { return PoolMaintainPlan(toSpawn: [], toDisplace: []) }
-        let prefix = "sona-worker-"
         var bySlot: [Int: [WorkerSlotInfo]] = [:]
         for w in workers {
-            guard w.label.hasPrefix(prefix),
-                  let idx = Int(w.label.dropFirst(prefix.count)) else { continue }
+            guard let idx = poolSlotIndex(ofLabel: w.label) else { continue }
             bySlot[idx, default: []].append(w)
         }
         var toSpawn: [String] = []
         var toDisplace: [String] = []
         for idx in 1...target {
-            let label = "\(prefix)\(idx)"
+            let label = "\(poolSlotPrefix)\(idx)"
             let occupants = bySlot[idx] ?? []
             if occupants.isEmpty {
                 // Vanish vs user-removed. The user-removed set is the
@@ -701,14 +737,18 @@ class WorkerManager: ObservableObject {
         return spawned
     }
 
+    /// Label for a worker the user is Adding (the Add buttons pass no label;
+    /// every programmatic refill names its slot). Records the slot as
+    /// user-added so it can be resurrected above the pool size.
+    func claimNextAddedSlot() -> String {
+        let highest = workers.compactMap { WorkerManager.poolSlotIndex(ofLabel: $0.label) }.max() ?? 0
+        let label = "\(WorkerManager.poolSlotPrefix)\(highest + 1)"
+        userAddedLabels.insert(label)
+        return label
+    }
+
     func addWorker(label: String? = nil, engine: WorkerEngine = WorkerEngine.defaultEngine, model: String? = nil) {
-        let usedIndices = workers.compactMap { w -> Int? in
-            let prefix = "sona-worker-"
-            guard w.label.hasPrefix(prefix) else { return nil }
-            return Int(w.label.dropFirst(prefix.count))
-        }
-        let index = (usedIndices.max() ?? 0) + 1
-        let workerLabel = label ?? "sona-worker-\(index)"
+        let workerLabel = label ?? claimNextAddedSlot()
         // Explicit re-add clears any prior user-removal for this label so
         // maintainPoolSize resumes treating vanishes here as refill-worthy.
         userRemovedLabels.remove(workerLabel)
@@ -767,6 +807,7 @@ class WorkerManager: ObservableObject {
         // vanish and immediately respawn — which is exactly the "silently
         // respawn on tick" bug 63f7e71 tried to fix.
         userRemovedLabels.insert(slotLabel)
+        userAddedLabels.remove(slotLabel)
 
         // Resolve the pid via three fallback sources in order of trust:
         //   1. Worker.spawnedPid — captured at startProcess time on the Worker
