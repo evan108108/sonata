@@ -136,7 +136,8 @@ class WorkerManager: ObservableObject {
     /// what makes cycleWorkerById skip: pollHealth copies the DB's 'draining'
     /// into worker.status every 5s, so a worker someone drained with
     /// worker_drain would otherwise never be cyclable.
-    private var retiringWorkerIds = Set<String>()
+    /// Internal (not private) so tests can stage a retiring worker.
+    var retiringWorkerIds = Set<String>()
     private var statusObservers: [String: AnyCancellable] = [:]  // worker.id → status sub
     private var workersArraySub: AnyCancellable?
 
@@ -557,6 +558,49 @@ class WorkerManager: ObservableObject {
     /// off both the cooperative pool and the main thread (SCT-4 / UI hang).
     @MainActor
     @discardableResult
+    /// True while the pool still owns `worker`: this exact Worker instance
+    /// (identity, not label or id) is in `workers` and no cycle or removal
+    /// has claimed it. A coordinator whose Worker fails this check is an
+    /// orphan. Nothing shows it, nothing kills it on purpose, and its
+    /// registration deletes the rows of the Workers that ARE in the pool
+    /// (worker_register removes every other row with its sessionLabel).
+    /// 12/23 on scout-cloud and on Evan's Mac: two coordinators per slot
+    /// took turns registering, the reaper SIGTERMed whichever had no row,
+    /// and its auto-restart re-registered it, forever.
+    func ownsLiveWorker(_ worker: Worker) -> Bool {
+        workers.contains { $0 === worker } && !retiringWorkerIds.contains(worker.id)
+    }
+
+    /// The only way to take Workers out of `workers` without going through
+    /// removeWorker or a cycle teardown. It freezes each coordinator and
+    /// kills its process first, so no path can leave a live, auto-restarting
+    /// coordinator behind with no Worker in the pool. A worker with a cycle or
+    /// removal in flight is only frozen: that path owns its kill.
+    func detachWorkers(_ ids: Set<String>, reason: String) {
+        guard !ids.isEmpty else { return }
+        let grace = CycleSettings.shared.sigtermGrace
+        for worker in workers where ids.contains(worker.id) {
+            worker.coordinator?.autoRestartEnabled = false
+            let pid = worker.spawnedPid
+            if retiringWorkerIds.contains(worker.id) || pid <= 0 {
+                print("[pool] detach (\(reason)): \(worker.label) \(worker.id) — coordinator frozen")
+                continue
+            }
+            print("[pool] detach (\(reason)): \(worker.label) \(worker.id) — coordinator frozen, SIGTERM pid=\(pid)")
+            kill(pid, SIGTERM)
+            DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
+                if kill(pid, 0) == 0 {
+                    print("[pool] detach: pid \(pid) survived SIGTERM — SIGKILL")
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+        workers.removeAll { ids.contains($0.id) }
+        if let selected = selectedWorkerId, ids.contains(selected) {
+            selectedWorkerId = workers.first?.id
+        }
+    }
+
     func maintainPoolSize() async -> [String] {
         let target = WorkerManager.defaultWorkerCount
         let snapshot = workers.map {
@@ -635,18 +679,26 @@ class WorkerManager: ObservableObject {
                 alertSupervisor(message: "Replacing offline worker \(stale.label) — auto-spawn refilling slot")
             }
         }
-        if !displacedSet.isEmpty {
-            workers.removeAll { displacedSet.contains($0.id) }
-            if let selected = selectedWorkerId, displacedSet.contains(selected) {
-                selectedWorkerId = workers.first?.id
-            }
-        }
+        // pgrep found no process, but the coordinator may be inside its 3s
+        // auto-restart window. Freeze it so it can't come back as an orphan.
+        detachWorkers(displacedSet, reason: "displaced offline")
 
+        // The plan came from a snapshot taken before the pgrep await above.
+        // Re-check each slot now: a cycle's replacement or a restart may
+        // have filled it meanwhile, and a second Worker on one label is how
+        // the 12/23 loop started (14:15:39 local: cycle spawned
+        // worker-3339524111, then "missing slot" spawned worker-3349560546).
+        var spawned: [String] = []
         for label in toSpawn {
+            if workers.contains(where: { $0.label == label && $0.status != .offline }) {
+                print("[pool] slot \(label) filled since plan — spawn skipped")
+                continue
+            }
             print("[pool] missing slot — spawning \(label)")
             addWorker(label: label)
+            spawned.append(label)
         }
-        return toSpawn
+        return spawned
     }
 
     func addWorker(label: String? = nil, engine: WorkerEngine = WorkerEngine.defaultEngine, model: String? = nil) {
@@ -1039,12 +1091,21 @@ class WorkerManager: ObservableObject {
                 for worker in self.workers {
                     if let info = serverState[worker.id] {
                         let status = info["status"] as? String ?? "offline"
-                        switch status {
-                        case "idle": worker.status = .idle
-                        case "busy": worker.status = .busy
-                        case "offline": worker.status = .offline
-                        case "draining": worker.status = .draining
-                        default: break
+                        // A cycle or removal in flight set .draining locally and
+                        // POSTed /drain asynchronously. A /list snapshot taken
+                        // before that POST landed must not flip it back to
+                        // idle/busy: that made the old worker look like a live
+                        // sibling, and the cycle's .starting replacement was then
+                        // dropped below as "displaced" (12/23, 14:15:39 local).
+                        let retiring = self.retiringWorkerIds.contains(worker.id)
+                        if !retiring {
+                            switch status {
+                            case "idle": worker.status = .idle
+                            case "busy": worker.status = .busy
+                            case "offline": worker.status = .offline
+                            case "draining": worker.status = .draining
+                            default: break
+                            }
                         }
                         if let eventId = info["currentEventId"] as? String, !eventId.isEmpty {
                             worker.currentEventId = eventId
@@ -1081,27 +1142,32 @@ class WorkerManager: ObservableObject {
                         //   overwritten by an earlier pollHealth tick that observed the
                         //   row before the drain POST landed — same effective state.
                         // - starting/restarting: in-flight registration; keep waiting.
+                        //   This is checked BEFORE the displaced test: a cycle's
+                        //   replacement has no row until +5s, and dropping it here
+                        //   orphaned its armed coordinator (12/23 loop seed).
                         // - anything else: surprise disappearance — surface as offline
                         //   so the supervisor can repair.
+                        // A sibling with a cycle or removal in flight is on its way
+                        // out, so it can't displace anyone.
+                        let inFlightStart = worker.status == .starting || worker.status == .restarting
                         let displacedBySameSlot = self.workers.contains { other in
                             other.id != worker.id
                                 && other.label == worker.label
                                 && other.status != .offline
                                 && other.status != .draining
+                                && !self.retiringWorkerIds.contains(other.id)
                         }
-                        if worker.status == .draining || displacedBySameSlot {
+                        if worker.status == .draining || (!inFlightStart && displacedBySameSlot) {
                             toRemove.append(worker.id)
-                        } else if worker.status != .starting && worker.status != .restarting {
+                        } else if !inFlightStart {
                             worker.status = .offline
                         }
                     }
                 }
-                if !toRemove.isEmpty {
-                    self.workers.removeAll { toRemove.contains($0.id) }
-                    if let selected = self.selectedWorkerId, toRemove.contains(selected) {
-                        self.selectedWorkerId = self.workers.first?.id
-                    }
-                }
+                // Freezes each coordinator and kills its process before the
+                // Worker leaves the array, so a removed Worker can't keep
+                // running and re-registering.
+                self.detachWorkers(Set(toRemove), reason: "row gone")
                 // Pool maintainer — every health tick. Cheap when the pool is full
                 // (single dictionary build); spawns deterministically when a slot is
                 // missing. Replaces the implicit assumption that cycleWorker is the
@@ -1355,7 +1421,21 @@ class WorkerCoordinator: NSObject, LocalProcessTerminalViewDelegate {
             let spawnEngine = worker.engine
             let spawnBinary = WorkerManager.binary(for: spawnEngine)
             let port = Int(ProcessInfo.processInfo.environment["SONATA_PORT"] ?? "") ?? 3211
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            let spawnPid = pid
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+                // Register only for a process that is still this spawn's and
+                // still the pool's. worker_register deletes every other row
+                // with this label, so a stale registration evicts the live
+                // sibling and resets restartAttempts, which kept the 3-attempt
+                // cap from ever tripping in the 12/23 loop.
+                guard let self else { return }
+                let skip: String? = DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { self.registerSkipReason(spawnPid: spawnPid) }
+                }
+                if let skip {
+                    print("[\(label)] register skipped for \(workerId): \(skip)")
+                    return
+                }
                 // Register
                 var req = URLRequest(url: URL(string: "http://localhost:\(port)/api/worker/register")!)
                 req.httpMethod = "POST"
@@ -1653,42 +1733,116 @@ class WorkerCoordinator: NSObject, LocalProcessTerminalViewDelegate {
         let jsonlSize = (try? FileManager.default.attributesOfItem(atPath: jsonlPath)[.size] as? Int) ?? -1
         print("[DEBUG] [\(worker.label)] exit detail: workerId=\(worker.id) sessionId=\(worker.sessionId) jsonl=\(jsonlPath) jsonl_size=\(jsonlSize) exitCode=\(exitCode ?? -1) restartAttempts=\(restartAttempts)")
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.worker.status = .offline
-            self.lastExitCode = exitCode
-            // Clear the spawnedPid on confirmed exit. If auto-restart fires
-            // below, startProcess captures a fresh pid. If not, spawnedPid
-            // stays 0 and removeWorker falls through to the coordinator/
-            // pgrep fallbacks — which is safe because the process is dead.
-            self.worker.spawnedPid = 0
+            MainActor.assumeIsolated { _ = self?.handleExit(exitCode: exitCode) }
+        }
+    }
 
-            guard self.autoRestartEnabled else { return }
+    /// What `handleExit` did with an exited process.
+    enum ExitDecision: Equatable {
+        /// Auto-restart was already off (stop, cycle, removal, bound hit).
+        case stopped
+        /// The pool no longer owns this Worker: frozen, not restarted.
+        case orphaned
+        /// Too many restarts: frozen and the supervisor alerted.
+        case bounded
+        /// A restart is scheduled.
+        case restart(useResume: Bool)
+    }
 
-            let maxAttempts = CycleSettings.shared.maxAutoRestarts
-            self.restartAttempts += 1
-            if WorkerCoordinator.shouldDisableAfterAttempts(attempts: self.restartAttempts, max: maxAttempts) {
-                self.autoRestartEnabled = false
-                let exitDesc = exitCode.map(String.init(describing:)) ?? "?"
-                print("[\(self.worker.label)] Auto-restart bound (\(maxAttempts)) exceeded — disabling autoRestart (lastExit=\(exitDesc))")
-                WorkerManager.shared.alertSupervisor(
-                    type: "auto-restart-bound",
-                    message: "Worker \(self.worker.label) hit auto-restart bound (\(maxAttempts) consecutive attempts); lastExit=\(exitDesc). autoRestart disabled — pool maintainer or supervisor must intervene."
-                )
-                return
-            }
+    /// Auto-restarts inside this window count toward the restart bound even
+    /// when a registration in between reset `restartAttempts`. In the 12/23
+    /// loop each restart registered within 5s and was SIGTERMed about 60s
+    /// later, so the per-registration counter never passed 1.
+    static let autoRestartWindow: TimeInterval = 600
 
-            // Pick --resume vs --session-id based on JSONL state. Claude rejects
-            // --session-id with "already in use" once a JSONL exists for that
-            // UUID; before this guard, the auto-restart loop produced a silent
-            // infinite restart on the 2026-05-18 incident. --resume rehydrates
-            // the prior conversation (Evan, 2026-05-18: "RESUME").
-            let useResume = WorkerCoordinator.sessionJSONLExists(sessionId: self.worker.sessionId)
-            print("[\(self.worker.label)] Auto-restarting in 3s (attempt \(self.restartAttempts)/\(maxAttempts), useResume=\(useResume))...")
-            self.worker.status = .restarting
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.startProcess(restartNudge: useResume)
+    /// Times of this coordinator's recent auto-restarts, pruned to the window.
+    var recentRestarts: [Date] = []
+
+    /// Main-queue exit handling. `scheduleRestart` runs the restart after a
+    /// delay (3s in production); tests pass their own to observe it.
+    @MainActor @discardableResult
+    func handleExit(
+        exitCode: Int32?,
+        manager: WorkerManager = .shared,
+        now: Date = Date(),
+        scheduleRestart: (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
+        }
+    ) -> ExitDecision {
+        worker.status = .offline
+        lastExitCode = exitCode
+        // Clear the spawnedPid on confirmed exit. If auto-restart fires
+        // below, startProcess captures a fresh pid. If not, spawnedPid
+        // stays 0 and removeWorker falls through to the coordinator/
+        // pgrep fallbacks — which is safe because the process is dead.
+        worker.spawnedPid = 0
+
+        guard autoRestartEnabled else { return .stopped }
+
+        // An orphan never comes back. Restarting it re-registers its label,
+        // which deletes the rows of the Workers the pool does own.
+        guard manager.ownsLiveWorker(worker) else {
+            autoRestartEnabled = false
+            print("[restart] skipped orphaned coordinator \(worker.label) \(worker.id)")
+            return .orphaned
+        }
+
+        let maxAttempts = CycleSettings.shared.maxAutoRestarts
+        restartAttempts += 1
+        recentRestarts = recentRestarts.filter { now.timeIntervalSince($0) < WorkerCoordinator.autoRestartWindow }
+        recentRestarts.append(now)
+        if WorkerCoordinator.shouldDisableAfterAttempts(attempts: restartAttempts, max: maxAttempts)
+            || WorkerCoordinator.shouldDisableAfterAttempts(attempts: recentRestarts.count, max: maxAttempts) {
+            autoRestartEnabled = false
+            let exitDesc = exitCode.map(String.init(describing:)) ?? "?"
+            print("[\(worker.label)] Auto-restart bound (\(maxAttempts)) exceeded — disabling autoRestart (lastExit=\(exitDesc), consecutive=\(restartAttempts), inWindow=\(recentRestarts.count))")
+            manager.alertSupervisor(
+                type: "auto-restart-bound",
+                message: "Worker \(worker.label) hit auto-restart bound (\(maxAttempts) attempts; consecutive=\(restartAttempts), within \(Int(WorkerCoordinator.autoRestartWindow))s=\(recentRestarts.count)); lastExit=\(exitDesc). autoRestart disabled — pool maintainer or supervisor must intervene."
+            )
+            return .bounded
+        }
+
+        // Pick --resume vs --session-id based on JSONL state. Claude rejects
+        // --session-id with "already in use" once a JSONL exists for that
+        // UUID; before this guard, the auto-restart loop produced a silent
+        // infinite restart on the 2026-05-18 incident. --resume rehydrates
+        // the prior conversation (Evan, 2026-05-18: "RESUME").
+        let useResume = WorkerCoordinator.sessionJSONLExists(sessionId: worker.sessionId)
+        print("[\(worker.label)] Auto-restarting in 3s (attempt \(restartAttempts)/\(maxAttempts), useResume=\(useResume))...")
+        worker.status = .restarting
+        scheduleRestart(3.0) { [weak self] in
+            guard let self else { return }
+            if self.restartStillWanted(manager: manager) {
+                self.startProcess(restartNudge: useResume)
             }
         }
+        return .restart(useResume: useResume)
+    }
+
+    /// Re-checked when the delayed restart fires: the pool can drop the
+    /// Worker, or a cycle or removal can claim it, during the 3s wait.
+    @MainActor
+    func restartStillWanted(manager: WorkerManager = .shared) -> Bool {
+        guard autoRestartEnabled else { return false }
+        guard manager.ownsLiveWorker(worker) else {
+            autoRestartEnabled = false
+            print("[restart] skipped orphaned coordinator \(worker.label) \(worker.id)")
+            return false
+        }
+        return true
+    }
+
+    /// Why the +5s registration of the process spawned as `spawnPid` must not
+    /// go out, or nil to register. `spawnPid` 0 means the pid wasn't captured
+    /// at spawn; that case keeps the old behavior and is judged on ownership.
+    @MainActor
+    func registerSkipReason(spawnPid: pid_t, manager: WorkerManager = .shared) -> String? {
+        guard manager.ownsLiveWorker(worker) else { return "orphaned coordinator" }
+        if spawnPid > 0 && (worker.spawnedPid != spawnPid || kill(spawnPid, 0) != 0) {
+            return "spawned pid \(spawnPid) is no longer running"
+        }
+        return nil
     }
 }
 
