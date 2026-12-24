@@ -1,5 +1,5 @@
 {
-  "_doc": "Self-test for waiting-on-evan.mjs. The #916 ask (thread fd6e94ef, sent 2026-12-07T15:00:13Z) as it stood on 2026-12-09 14:25Z: Evan had not replied by email, and the only trigger on the subject was 7a98c0f9, created 12/07 14:21:52Z for the ORIGINAL ask (a5666135). Its prompt did not name #916 or the thread until daily-learnings added leg 2b on 12/09. Message and prompts copied from AgentMail and calendar_all on 2026-12-09. The 48h grace: at 14:25Z the ask was 47.4h old (sent 12/07 15:00:13Z), so a sweep then reads it as too-new; the first daily run that can flag it is one after 12/09 15:00:13Z. The cases therefore judge at 12/09 15:01Z with the 14:25Z owner state, and one case pins the 14:25Z reading itself. AFK-tag cases (added 2026-12-12): the Snøhetta ask f8aace0a went out as \"[AFK-#session-…] X\"; Evan answered \"Archive is correct\" on the untagged fork effbc79c (\"Re: X\", 12/09 20:32:33Z), so normSubject must strip a leading AFK tag mixed with Re:/Fwd: in any order. Ask body is an excerpt of the real message (its ask lines kept); timestamps and ids copied from AgentMail on 12/12.",
+  "_doc": "Self-test for waiting-on-evan.mjs. The #916 ask (thread fd6e94ef, sent 2026-12-07T15:00:13Z) as it stood on 2026-12-09 14:25Z: Evan had not replied by email, and the only trigger on the subject was 7a98c0f9, created 12/07 14:21:52Z for the ORIGINAL ask (a5666135). Its prompt did not name #916 or the thread until daily-learnings added leg 2b on 12/09. Message and prompts copied from AgentMail and calendar_all on 2026-12-09. The 48h grace: at 14:25Z the ask was 47.4h old (sent 12/07 15:00:13Z), so a sweep then reads it as too-new; the first daily run that can flag it is one after 12/09 15:00:13Z. The cases therefore judge at 12/09 15:01Z with the 14:25Z owner state, and one case pins the 14:25Z reading itself. AFK-tag cases (added 2026-12-12): the Snøhetta ask f8aace0a went out as \"[AFK-#session-…] X\"; Evan answered \"Archive is correct\" on the untagged fork effbc79c (\"Re: X\", 12/09 20:32:33Z), so normSubject must strip a leading AFK tag mixed with Re:/Fwd: in any order. Ask body is an excerpt of the real message (its ask lines kept); timestamps and ids copied from AgentMail on 12/12. parkedCases (added 2026-12-24) drive the parked-with-evan page through a series of daily runs: each run gets only the mail its look-back would return, and the page text is carried from run to run through render and parse. Messages are excerpts of real ones (ids, subjects and send times copied from AgentMail 12/24) unless the thread id says fixture.",
   "now": "2026-12-09T15:01:00Z",
   "message": {
     "thread_id": "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888",
@@ -411,6 +411,514 @@
       "evanMessages": [],
       "owners": [],
       "expect": "no-ask"
+    }
+  ],
+  "parkedCases": [
+    {
+      "name": "an ask that ages out of the 14-day window stays on the page, oldest first",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            },
+            {
+              "thread_id": "2035df0a-6396-469f-b502-1abe7fb9ad65",
+              "timestamp": "2026-12-19T14:07:21.432Z",
+              "subject": "Re: PostHog was hacked last week: 3 quick checks only you can do",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Until you look in our PostHog account, we can't tell whether an AI key or password of ours was among what PostHog lost. If one was, whoever took it can still use it.\n1. Did any email come from security@posthog.com?\nI won't ask again; it's with you.\nThreads: da1b518c, 3a3211a3"
+            }
+          ]
+        },
+        {
+          "now": "2027-01-13T14:40:00Z"
+        },
+        {
+          "now": "2027-01-14T14:40:00Z"
+        }
+      ],
+      "expect": {
+        "rows": [
+          "2035df0a",
+          "625099db"
+        ],
+        "contains": [
+          "only Enginable staff?",
+          "whoever took it can still use it."
+        ]
+      }
+    },
+    {
+      "name": "Evan's reply on the thread removes the row, even after the ask aged out",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            },
+            {
+              "thread_id": "2035df0a-6396-469f-b502-1abe7fb9ad65",
+              "timestamp": "2026-12-19T14:07:21.432Z",
+              "subject": "Re: PostHog was hacked last week: 3 quick checks only you can do",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Until you look in our PostHog account, we can't tell whether an AI key or password of ours was among what PostHog lost. If one was, whoever took it can still use it.\n1. Did any email come from security@posthog.com?\nI won't ask again; it's with you.\nThreads: da1b518c, 3a3211a3"
+            }
+          ]
+        },
+        {
+          "now": "2027-01-13T14:40:00Z"
+        },
+        {
+          "now": "2027-01-14T14:40:00Z",
+          "evanMessages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2027-01-14T09:00:00Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "evan frohlich <evan108108@gmail.com>"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "rows": [
+          "2035df0a"
+        ],
+        "removed": [
+          "625099db"
+        ]
+      }
+    },
+    {
+      "name": "a dismissal removes the row, even after the ask aged out",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            },
+            {
+              "thread_id": "2035df0a-6396-469f-b502-1abe7fb9ad65",
+              "timestamp": "2026-12-19T14:07:21.432Z",
+              "subject": "Re: PostHog was hacked last week: 3 quick checks only you can do",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Until you look in our PostHog account, we can't tell whether an AI key or password of ours was among what PostHog lost. If one was, whoever took it can still use it.\n1. Did any email come from security@posthog.com?\nI won't ask again; it's with you.\nThreads: da1b518c, 3a3211a3"
+            }
+          ]
+        },
+        {
+          "now": "2027-01-13T14:40:00Z"
+        },
+        {
+          "now": "2027-01-14T14:40:00Z",
+          "dismissed": {
+            "2035df0a-6396-469f-b502-1abe7fb9ad65": {
+              "why": "fixture: Evan checked all three",
+              "at": "2027-01-14T09:00:00Z"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "rows": [
+          "625099db"
+        ],
+        "removed": [
+          "2035df0a"
+        ]
+      }
+    },
+    {
+      "name": "a removed ask still inside the window is not put back the next day",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            }
+          ]
+        },
+        {
+          "now": "2026-12-25T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            }
+          ],
+          "evanMessages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-25T09:00:00Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "evan frohlich <evan108108@gmail.com>"
+            }
+          ]
+        },
+        {
+          "now": "2026-12-26T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            }
+          ],
+          "evanMessages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-25T09:00:00Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "evan frohlich <evan108108@gmail.com>"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "rows": []
+      }
+    },
+    {
+      "name": "control: an Evan message or a dismissal from BEFORE the ask removes nothing",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T15:10:16.064Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan, one question from this email is still open: should a customer's team members be able to stop or kill the sandbox jobs on their own site, or only Enginable staff? Today any signed-in team member who knows the address (/sandboxes or /tools/sandbox-manager) can.\nI recommend staff only.\nI won't ask again; it's with you."
+            }
+          ],
+          "evanMessages": [
+            {
+              "thread_id": "625099db-92eb-4beb-ac47-fc03adadad3f",
+              "timestamp": "2026-12-19T09:00:00Z",
+              "subject": "Re: Security fix to merge: some internal AdaptEngine pages open without signing in (PR #954)",
+              "from": "evan frohlich <evan108108@gmail.com>"
+            }
+          ],
+          "dismissed": {
+            "625099db-92eb-4beb-ac47-fc03adadad3f": {
+              "why": "fixture: older ask",
+              "at": "2026-12-19T10:00:00Z"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "rows": [
+          "625099db"
+        ]
+      }
+    },
+    {
+      "name": "Evan writing on another thread with the same subject marks the row and doesn't remove it (b7a1aaa6 vs 0489e557); the mark outlives the window",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "b7a1aaa6-0e42-4325-9cb5-36824c703363",
+              "timestamp": "2026-12-19T02:36:53.300Z",
+              "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Scout's Supervisor isn't watching anything until it's logged in again.\n\nI won't ask again; it's with you."
+            }
+          ],
+          "evanMessages": [
+            {
+              "thread_id": "0489e557-304b-4cc8-99d8-46c487f12081",
+              "timestamp": "2026-12-21T15:03:32Z",
+              "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+              "from": "evan frohlich <evan108108@gmail.com>"
+            }
+          ]
+        },
+        {
+          "now": "2027-01-13T14:40:00Z"
+        }
+      ],
+      "expect": {
+        "rows": [
+          "b7a1aaa6"
+        ],
+        "contains": [
+          "[Evan wrote on 0489e557, same subject, after this was sent."
+        ]
+      }
+    },
+    {
+      "name": "a combined re-ask and an ask it covers are one row",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "b7a1aaa6-0e42-4325-9cb5-36824c703363",
+              "timestamp": "2026-12-19T02:36:53.300Z",
+              "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Scout's Supervisor isn't watching anything until it's logged in again.\n\nI won't ask again; it's with you."
+            }
+          ]
+        },
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "b7a1aaa6-0e42-4325-9cb5-36824c703363",
+              "timestamp": "2026-12-19T02:36:53.300Z",
+              "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Scout's Supervisor isn't watching anything until it's logged in again.\n\nI won't ask again; it's with you."
+            },
+            {
+              "thread_id": "00000000-0000-4000-8000-00000000c0b1",
+              "timestamp": "2026-12-23T15:00:00Z",
+              "subject": "Two asks still with you (fixture)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Two things are still open.\nI won't ask again unless something changes.\nThreads: b7a1aaa6, da1b518c"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "rows": [
+          "00000000"
+        ],
+        "removed": [
+          "b7a1aaa6"
+        ]
+      }
+    },
+    {
+      "name": "Evan's reply on a covered thread removes the combined row",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "2035df0a-6396-469f-b502-1abe7fb9ad65",
+              "timestamp": "2026-12-19T14:07:21.432Z",
+              "subject": "Re: PostHog was hacked last week: 3 quick checks only you can do",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Until you look in our PostHog account, we can't tell whether an AI key or password of ours was among what PostHog lost. If one was, whoever took it can still use it.\n1. Did any email come from security@posthog.com?\nI won't ask again; it's with you.\nThreads: da1b518c, 3a3211a3"
+            }
+          ]
+        },
+        {
+          "now": "2027-01-13T14:40:00Z",
+          "evanMessages": [
+            {
+              "thread_id": "3a3211a3-0000-4000-8000-000000000001",
+              "timestamp": "2027-01-12T09:00:00Z",
+              "subject": "a covered thread (fixture)",
+              "from": "evan frohlich <evan108108@gmail.com>"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "rows": [],
+        "removed": [
+          "2035df0a"
+        ]
+      }
+    },
+    {
+      "name": "dismissing a covered thread as \"parked\" doesn't remove the re-ask's row",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "2a687ad8-50a6-48fc-bace-9fcd44cd2cf4",
+              "timestamp": "2026-12-13T17:10:50Z",
+              "subject": "Take the settings-redirect fix now, or hold?",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "It's a small fix. Reply with a number.\nI won't ask again; it's with you.\nThreads: 3394f314"
+            }
+          ],
+          "dismissed": {
+            "3394f314-4c95-4baa-85ff-a81c2d8197a1": {
+              "why": "final re-ask sent; parked with Evan",
+              "at": "2026-12-13T17:11:05Z"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "rows": [
+          "2a687ad8"
+        ]
+      }
+    },
+    {
+      "name": "the cell takes the ask line and the email's own \"If I don't hear back\" sentence, without the promise not to ask again",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "0489e557-304b-4cc8-99d8-46c487f12081",
+              "timestamp": "2026-12-22T15:00:41Z",
+              "subject": "Re: [AE-192 floor-probe] probe token out of quota",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Evan,\n\nScout's automatic restart runs from your laptop.\n\nI can put the restart on Scout's own machine instead, which is always on. OK to do that?\n\nIf I don't hear back, it stays on your laptop: it will run as soon as the laptop wakes, and you'll get an email when it runs late.\n\nI won't ask again unless something changes."
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "rows": [
+          "0489e557"
+        ],
+        "contains": [
+          "I can put the restart on Scout's own machine instead, which is always on. OK to do that? If I don't hear back, it stays on your laptop: it will run as soon as the laptop wakes"
+        ],
+        "excludes": [
+          "ask again unless something changes",
+          "doesn't say what happens"
+        ]
+      }
+    },
+    {
+      "name": "a cost given as bullets is kept; pipes, backslashes and < survive the page",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "00000000-0000-4000-8000-00000000f1f1",
+              "timestamp": "2026-12-20T10:00:00Z",
+              "subject": "A | B \\ <c> (fixture)",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "OK to move it?\nIf you don't answer, it stays as it is, which means:\n- a fix lands in `x | y`\n- C:\\ stays <old>\n\nSomething else.\nI won't ask again unless something changes."
+            }
+          ]
+        },
+        {
+          "now": "2027-01-13T14:40:00Z"
+        }
+      ],
+      "expect": {
+        "rows": [
+          "00000000"
+        ],
+        "contains": [
+          "it stays as it is, which means: a fix lands in `x | y` C:\\ stays <old>"
+        ],
+        "excludes": [
+          "Something else."
+        ]
+      }
+    },
+    {
+      "name": "control: an ask that isn't parked gets no row",
+      "runs": [
+        {
+          "now": "2026-12-24T14:40:00Z",
+          "messages": [
+            {
+              "thread_id": "fd6e94ef-5944-4cd1-b104-5e4d3e5ee888",
+              "message_id": "<010001a251050853-eb86d6e2-3203-4eab-8922-fb03c1ea3265-000000@email.amazonses.com>",
+              "subject": "Re: Two AdaptEngine bugs with no owner: want me to open the fix PRs?",
+              "timestamp": "2026-12-07T15:00:13.965Z",
+              "from": "Sona Claude <sona@agentmail.to>",
+              "to": [
+                "evan108108@gmail.com"
+              ],
+              "extracted_text": "Both are fixed and live (Deploy Fleet succeeded 14:55Z and 14:59Z).\n1. Guests (people invited to specific leads) can no longer open other leads' contacts, intel, drafts, pipeline or score in the web app, the firm-wide contact and lead lists, or who a lead was shared with. #915, 73ec1748.\n2. Guests can no longer use the MCP; it tells them to ask an admin for member access. #914, 8d25bbfb.\nToday there are 10 guest seats (8 people, 6 workspaces). None has ever connected the MCP, so nobody loses anything they use.\nStill open: review found about 30 more lead pages with the same gap the audit missed. One middleware check would cover them all (#916). Want me to build it?"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "rows": []
+      }
     }
   ]
 }

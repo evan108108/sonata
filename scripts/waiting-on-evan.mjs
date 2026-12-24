@@ -11,7 +11,7 @@
  * but nothing checked it was followed. Scout's check-in has this check for
  * asks to Scout (STEP 0d, calendar d2ca61cc); asks to Evan had none.
  *
- * What it does (READ ONLY, except --act filing one pending task):
+ * What it does (writes only the parked page, plus one pending task with --act):
  *   1. Lists Sona's sent messages to Evan from the last WINDOW_DAYS days. It
  *      reads /messages?labels=sent, not /threads: AgentMail's thread list
  *      leaves out threads that hold only sent mail, which is exactly the
@@ -45,6 +45,26 @@
  *   4. Prints every judged message, the orphans, then the self-test and the
  *      control (last, so the scheduler's `tail` keeps them).
  *
+ *   5. Rewrites the "parked with Evan" page (PARKED_PAGE_PATH): one row per
+ *      parked ask, oldest first. Parked asks are never raised again, and after
+ *      WINDOW_DAYS they left this sweep's view too, so nothing listed them
+ *      (12/24: a security question, 625099db, and the PostHog checks, 2035df0a,
+ *      were about to go that way). The page is its own store: each run parses
+ *      the rows already there and merges into them.
+ *        - It reads EVERY Sona→Evan message in the look-back, not only the
+ *          newest per subject: b7a1aaa6 (Supervisor login) is hidden behind a
+ *          later email that reuses its subject.
+ *        - A row goes only when Evan writes on its thread (or on a thread its
+ *          "Threads:" line covers) after it was sent, or when its own thread is
+ *          dismissed. Dismissing a covered thread doesn't count: workers dismiss
+ *          the original ask as "parked" right after the re-ask (3394f314).
+ *        - Evan writing on ANOTHER thread with the same subject only marks the
+ *          row, because that subject may be reused (0489e557 vs b7a1aaa6).
+ *        - Look-back: back to the page's last sweep, at least WINDOW_DAYS;
+ *          FIRST_LOOKBACK_DAYS when there is no page yet.
+ *        - A broken run leaves the page as it was.
+ *      It never emails Evan and never makes a parked ask an orphan.
+ *
  * Self-test (every run): scripts/fixtures/waiting-on-evan-fixtures.json holds
  * the #916 ask with the owners that existed on 12/09 14:25Z. With only the
  * pre-leg-2b trigger it must come out ORPHAN; with leg 2b (names #916) it must
@@ -72,10 +92,12 @@
  *   node waiting-on-evan.mjs              report only
  *   node waiting-on-evan.mjs --act        report + file the task (scheduler)
  *   node waiting-on-evan.mjs --self-test  fixtures only, no network
- *   WAITING_ON_EVAN_DRY_RUN=1 ... --act   print the task instead of filing it
+ *   WAITING_ON_EVAN_DRY_RUN=1 ... --act   print the task instead of filing it,
+ *                                         and leave the parked page alone
  *   node waiting-on-evan.mjs --dismiss <threadId> --why '...'
- *                                         mark an ask resolved by events (the
- *                                         only write; a local JSON ledger)
+ *                                         mark an ask resolved by events (a
+ *                                         local JSON ledger) and take its row
+ *                                         off the parked page
  *
  * Reads the AgentMail key from $AGENTMAIL_API_KEY or /Users/evan/memory/.env,
  * and tasks/calendar from Sonata's HTTP API (the same rows the mem_task_list
@@ -94,9 +116,11 @@ const AGENTMAIL_API = "https://api.agentmail.to/v0";
 const SONATA_API = process.env.SONATA_API || "http://localhost:3211";
 const ENV_PATH = "/Users/evan/memory/.env";
 const DISMISS_PATH = process.env.WAITING_ON_EVAN_DISMISSED || path.join(os.homedir(), ".sonata", "state", "waiting-on-evan-dismissed.json");
+const PARKED_PAGE_PATH = process.env.WAITING_ON_EVAN_PARKED_PAGE || path.join(os.homedir(), ".sonata", "wiki", "sonata", "parked-with-evan.md");
 const FIXTURES_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "waiting-on-evan-fixtures.json");
 
 const WINDOW_DAYS = 14;
+const FIRST_LOOKBACK_DAYS = 60;
 const MIN_AGE_HOURS = 48;
 const HOLD_DAYS = 5;
 const HOUR_MS = 3_600_000;
@@ -104,12 +128,14 @@ const DAY_MS = 24 * HOUR_MS;
 const HTTP_TIMEOUT_MS = 30_000;
 const MESSAGE_PAGE = 100;
 const MAX_MESSAGE_PAGES = 30;
+const THREAD_FETCH_CONCURRENCY = 8;
 const TASK_PAGE = 500;
 const CALENDAR_LIMIT = 1000;
 const OWNER_STATUSES = ["pending", "active"];
 const THREAD_PREFIX_LEN = 8;
 const MIN_SUBJECT_KEY_LEN = 16;
 const ASK_PRINT_LEN = 160;
+const PARKED_CELL_LEN = 600;
 
 // Control: an ask Evan is known to have answered (12/08 14:05Z → 15:02Z).
 const CONTROL_THREAD = "80073195-0cfa-49b0-9d5e-ed8f9e112e64";
@@ -257,12 +283,162 @@ function judge(msg, evanMsgs, owners, now, parkers = [], dismissed = {}) {
   return { ...base, status: "ORPHAN", detail: "no Evan reply, no task or trigger names it" };
 }
 
+// ---------- the "parked with Evan" page (pure; the self-test runs these) ----------
+
+const THREADS_LINE_RE = /^\s*Threads:\s*(.+)$/im;
+const THREAD_PREFIX_RE = new RegExp(`\\b[0-9a-f]{${THREAD_PREFIX_LEN}}\\b`, "gi");
+const NO_ANSWER_RE = /\b(?:(?:if|until) (?:i|we) (?:don['’]t|do not) hear back|if you (?:don['’]t|do not) (?:answer|reply)|if there['’]s no (?:reply|answer))\b/i;
+const GREETING_RE = /^(?:(?:hi|hey|hello)\s+)?evan\s*[,:.!-]*$/i;
+const BULLET_RE = /^\s*(?:[-*•]|\d+\.)\s+/;
+const SENTENCE_SPLIT_RE = /(?<=[.?!])\s+/;
+const PAGE_ROW_RE = /^\|\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}Z\s*\|/;
+const LAST_SWEPT_RE = /^Last swept: (\S+)$/m;
+const PAGE_COLUMNS = ["Sent (UTC)", "Subject", "What stays undone, and what that costs", "Thread"];
+const COVERS_LABEL = "covers";
+const NO_SENTENCE_LABEL = "(The email doesn't say what happens with no answer. It opens:)";
+const FORK_NOTE_RE = /\s*\[Evan wrote on [^\]]*\]$/;
+
+const threadPrefix = (id) => id.slice(0, THREAD_PREFIX_LEN).toLowerCase();
+const sentMinute = (m) => `${iso(ts(m)).slice(0, 16).replace("T", " ")}Z`;
+const rowSentMs = (r) => Date.parse(r.sent.replace(" ", "T"));
+const rowKey = (r) => `${r.thread} ${r.sent}`;
+
+function coveredThreads(body) {
+  return [...new Set((body.match(THREADS_LINE_RE)?.[1].match(THREAD_PREFIX_RE) ?? []).map((x) => x.toLowerCase()))];
+}
+
+function clip(text) {
+  const t = text.replace(/\s+/g, " ").trim();
+  return t.length <= PARKED_CELL_LEN ? t : `${t.slice(0, PARKED_CELL_LEN).replace(/\s+\S*$/, "")} …`;
+}
+
+// The email's own words, never a paraphrase: the line that asks plus the "If I
+// don't hear back" sentence with what follows it on its line, and its bullets
+// when it ends with ":". Emails from before 12/20 have no such sentence; for
+// those the opening paragraph, labelled as that.
+function undoneAndCost(body) {
+  const lines = body.split("\n").map((l) => l.trim());
+  const at = lines.findIndex((l) => NO_ANSWER_RE.test(l));
+  if (at < 0) return clip(`${NO_SENTENCE_LABEL} ${lines.find((l) => l && !GREETING_RE.test(l)) ?? ""}`);
+  const sentences = lines[at].split(SENTENCE_SPLIT_RE);
+  const from = sentences.findIndex((s) => NO_ANSWER_RE.test(s));
+  const parts = [sentences.slice(from).filter((s) => !PARKED_RE.test(s) || NO_ANSWER_RE.test(s)).join(" ")];
+  if (lines[at].endsWith(":")) {
+    for (const l of lines.slice(at + 1)) {
+      if (BULLET_RE.test(l)) parts.push(l.replace(BULLET_RE, ""));
+      else if (l) break;
+    }
+  }
+  const askLine = lines.slice(0, at).find((l) => asksQuestion(l.replace(URL_RE, "")));
+  return clip([askLine, ...parts].filter(Boolean).join(" "));
+}
+
+const toParkedRow = (m) => {
+  const body = bodyOf(m);
+  return { sent: sentMinute(m), subject: clip(String(m.subject ?? "")), undone: undoneAndCost(body), thread: m.thread_id.toLowerCase(), covers: coveredThreads(body) };
+};
+
+/**
+ * Merge the page's rows with the parked asks among `messages` (full Sona→Evan
+ * messages), then drop what Evan answered or a session dismissed.
+ * Returns { rows, removed: [{row, why}], found, settled: [{row, why}] };
+ * `settled` are asks found in the mail that never needed a row.
+ */
+function mergeParked(existing, messages, evanMsgs, dismissed) {
+  const known = new Set(existing.map(rowKey));
+  const byKey = new Map(existing.map((r) => [rowKey(r), r]));
+  const found = messages.filter((m) => PARKED_RE.test(bodyOf(m))).map(toParkedRow);
+  for (const r of found) byKey.set(rowKey(r), r);
+  const all = [...byKey.values()].sort((a, b) => rowSentMs(a) - rowSentMs(b));
+  const rows = [], removed = [], settled = [];
+  for (const row of all) {
+    const later = evanMsgs.filter((e) => ts(e) > rowSentMs(row)).sort((a, b) => ts(a) - ts(b));
+    const reply = later.find((e) => e.thread_id.toLowerCase() === row.thread || row.covers.includes(threadPrefix(e.thread_id)));
+    const d = Object.entries(dismissed).find(([id]) => id.toLowerCase() === row.thread)?.[1];
+    const combined = all.find((o) => o.thread !== row.thread && rowSentMs(o) >= rowSentMs(row) && o.covers.includes(threadPrefix(row.thread)));
+    const why = reply ? `Evan replied ${reply.timestamp} on ${threadPrefix(reply.thread_id)}`
+      : d && Date.parse(d.at) > rowSentMs(row) ? `dismissed ${d.at}: ${d.why}`
+      : combined ? `now part of the combined re-ask ${threadPrefix(combined.thread)} of ${combined.sent}`
+      : null;
+    if (why) { (known.has(rowKey(row)) ? removed : settled).push({ row, why }); continue; }
+    const fork = later.find((e) => normSubject(e.subject) === normSubject(row.subject));
+    rows.push(fork ? { ...row, undone: `${row.undone.replace(FORK_NOTE_RE, "")} [Evan wrote on ${threadPrefix(fork.thread_id)}, same subject, after this was sent. Check whether that settles it.]` } : row);
+  }
+  return { rows, removed, settled, found: found.length };
+}
+
+const escCell = (s) => String(s).replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/</g, "&lt;").replace(/\s+/g, " ").trim();
+const unescCell = (s) => s.trim().replace(/&lt;/g, "<").replace(/\\([\\|])/g, "$1");
+
+function renderParkedPage(rows, now) {
+  const row = (r) => `| ${[r.sent, escCell(r.subject), escCell(r.undone), r.thread + (r.covers.length ? ` (${COVERS_LABEL} ${r.covers.join(", ")})` : "")].join(" | ")} |`;
+  return `---
+# Curated page: compileWiki must not structurally regenerate this file.
+# Written every day by scripts/waiting-on-evan.mjs in the Sonata repo.
+compile: preserve
+---
+
+# Parked with Evan
+
+[sonata](../sonata.md) › parked-with-evan
+
+Questions Sona asked Evan, asked once more, and then promised not to raise again. They are still open. Oldest first.
+
+- **Evan:** reply on the email thread to settle one.
+- **Sessions:** check here before saying nothing is pending. Don't email Evan about a row unless the facts have changed.
+- A row goes away only when Evan replies on its thread, or when a session runs \`waiting-on-evan.mjs --dismiss <thread id> --why '...'\`.
+
+Last swept: ${iso(now)}
+
+${rows.length ? `| ${PAGE_COLUMNS.join(" | ")} |
+|${PAGE_COLUMNS.map(() => "---").join("|")}|
+${rows.map(row).join("\n")}` : "Nothing is parked."}
+`;
+}
+
+// Throws on a row it can't read: rewriting the page without it would lose the ask.
+function parseParkedPage(text) {
+  const swept = Date.parse(text.match(LAST_SWEPT_RE)?.[1] ?? "");
+  if (Number.isNaN(swept)) throw new Error('no "Last swept:" line');
+  const table = text.split("\n").filter((l) => l.startsWith("|")).slice(2);
+  const rows = table.map((l) => {
+    const cells = l.trim().slice(1, -1).split(/(?<!(?:^|[^\\])(?:\\\\)*\\)\|/).map((c) => c.trim());
+    const [, thread, covers] = cells[3]?.match(new RegExp(`^([0-9a-f-]{36})(?: \\(${COVERS_LABEL} ([0-9a-f, ]+)\\))?$`)) ?? [];
+    if (!PAGE_ROW_RE.test(l) || cells.length !== PAGE_COLUMNS.length || !thread) throw new Error(`unreadable row: ${l.slice(0, 120)}`);
+    return { sent: cells[0], subject: unescCell(cells[1]), undone: unescCell(cells[2]), thread, covers: covers ? covers.split(", ") : [] };
+  });
+  return { rows, swept };
+}
+
+// Each case is a series of daily runs. The page text is carried from run to
+// run through render and parse, as in production.
+function parkedSelfTest(fx) {
+  return (fx.parkedCases ?? []).map((c) => {
+    let text = null, last = null;
+    for (const run of c.runs) {
+      const before = text === null ? [] : parseParkedPage(text).rows;
+      last = mergeParked(before, run.messages ?? [], run.evanMessages ?? [], run.dismissed ?? {});
+      text = renderParkedPage(last.rows, Date.parse(run.now));
+    }
+    const back = parseParkedPage(text).rows;
+    const got = { rows: back.map((r) => threadPrefix(r.thread)), removed: last.removed.map((r) => threadPrefix(r.row.thread)) };
+    const missing = (c.expect.contains ?? []).filter((x) => !back.some((r) => r.undone.includes(x)));
+    const absent = (c.expect.excludes ?? []).filter((x) => text.includes(x));
+    const same = JSON.stringify(back) === JSON.stringify(last.rows);
+    const ok = same && !missing.length && !absent.length && JSON.stringify(got.rows) === JSON.stringify(c.expect.rows) && JSON.stringify(got.removed) === JSON.stringify(c.expect.removed ?? []);
+    return { name: `page: ${c.name}`, expect: JSON.stringify(c.expect), got: JSON.stringify(got), ok, detail: [!same && "render/parse changed a row", missing.length && `missing ${missing}`, absent.length && `has ${absent}`, last.removed.map((r) => r.why).join("; ")].filter(Boolean).join(" | ") };
+  });
+}
+
 function selfTest() {
   const fx = JSON.parse(fs.readFileSync(FIXTURES_PATH, "utf8"));
   const results = fx.cases.map((c) => {
     const got = judge(c.message ?? fx.message, c.evanMessages ?? fx.evanMessages, c.owners, Date.parse(c.now ?? fx.now), c.parkers ?? [], c.dismissed ?? {});
     return { name: c.name, expect: c.expect, got: got.status, ok: got.status === c.expect, detail: got.detail };
   });
+  const page = parkedSelfTest(fx);
+  if (!page.length) throw new Error("fixtures hold no parkedCases");
+  results.push(...page);
   return { results, ok: results.every((r) => r.ok), askLine: askSentences(bodyOf(fx.message)).at(-1) ?? "" };
 }
 
@@ -297,7 +473,7 @@ function agentmail(key) {
         token = body.next_page_token ?? "";
         if (!token || msgs.length === 0 || ts(msgs.at(-1)) < since) return out;
       }
-      throw new Error(`messages labels=${label}: ${MAX_MESSAGE_PAGES} pages without reaching back ${WINDOW_DAYS} days; can't prove absence`);
+      throw new Error(`messages labels=${label}: ${MAX_MESSAGE_PAGES} pages without reaching back to ${iso(since)}; can't prove absence`);
     },
     thread: (id) => getJSON(`${base}/threads/${encodeURIComponent(id)}`, h),
   };
@@ -309,6 +485,24 @@ function loadDismissed() {
     throw new Error(`dismiss ledger ${DISMISS_PATH} unreadable: ${e.message}`);
   }
 }
+
+function readParkedPage() {
+  let text;
+  try { text = fs.readFileSync(PARKED_PAGE_PATH, "utf8"); } catch (e) {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  }
+  try { return parseParkedPage(text); } catch (e) { throw new Error(`parked page ${PARKED_PAGE_PATH}: ${e.message}; left as it is`); }
+}
+
+function writeParkedPage(rows, now) {
+  fs.mkdirSync(path.dirname(PARKED_PAGE_PATH), { recursive: true });
+  const tmp = `${PARKED_PAGE_PATH}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, renderParkedPage(rows, now));
+  fs.renameSync(tmp, PARKED_PAGE_PATH);
+}
+
+const printParked = (label, list) => { for (const { row, why } of list) console.log(`  ${label} ${threadPrefix(row.thread)} "${row.subject.slice(0, 70)}" (sent ${row.sent}): ${why.slice(0, ASK_PRINT_LEN)}`); };
 
 function dismiss(argv) {
   const i = argv.indexOf("--dismiss");
@@ -324,7 +518,24 @@ function dismiss(argv) {
   fs.mkdirSync(path.dirname(DISMISS_PATH), { recursive: true });
   fs.writeFileSync(DISMISS_PATH, JSON.stringify(ledger, null, 2) + "\n");
   console.log(`dismissed ${threadId}: ${why}`);
+  const page = readParkedPage();
+  if (page) {
+    const { rows, removed } = mergeParked(page.rows, [], [], ledger);
+    // Keep the page's own sweep time: no mail was read here.
+    if (removed.length) writeParkedPage(rows, page.swept);
+    printParked("parked page: removed", removed);
+    for (const r of rows.filter((x) => x.covers.includes(threadPrefix(threadId)))) console.log(`parked page: ${threadPrefix(threadId)} is covered by the row ${r.thread}, which stays. Dismiss that id to remove it.`);
+  }
   process.exit(0);
+}
+
+async function fetchThreads(am, ids) {
+  const threads = new Map();
+  const queue = [...new Set(ids)];
+  await Promise.all(Array.from({ length: THREAD_FETCH_CONCURRENCY }, async () => {
+    for (let id = queue.shift(); id; id = queue.shift()) threads.set(id, await am.thread(id));
+  }));
+  return threads;
 }
 
 async function loadOwners() {
@@ -384,7 +595,7 @@ For each one:
 function printSelfTest(st, verbose = SELF_TEST_ONLY) {
   for (const r of st.results.filter((x) => verbose || !x.ok)) console.log(`  ${r.ok ? "ok  " : "FAIL"} ${r.name}: expected ${r.expect}, got ${r.got} (${r.detail})`);
   console.log(st.ok
-    ? `SELF-TEST OK ${st.results.length}/${st.results.length}: the #916 ask ("${st.askLine}") with the 12/09 14:25Z owners is ORPHAN once past 48h, and owned once leg 2b names #916`
+    ? `SELF-TEST OK ${st.results.length}/${st.results.length} (${st.results.filter((r) => r.name.startsWith("page: ")).length} for the parked page): the #916 ask ("${st.askLine}") with the 12/09 14:25Z owners is ORPHAN once past 48h, and owned once leg 2b names #916`
     : `SELF-TEST FAILED ${st.results.filter((r) => r.ok).length}/${st.results.length}`);
 }
 
@@ -405,11 +616,18 @@ async function main() {
   let judged = [];
   let superseded = 0;
   let control = null;
+  let parked = null;
   try {
     const am = agentmail(agentmailKey());
-    const [sent, received, owners] = await Promise.all([am.messages("sent", since), am.messages("received", since), loadOwners()]);
-    const toEvan = sent.filter((m) => isFrom(m, INBOX) && isTo(m, EVAN));
-    const fromEvan = received.filter((m) => isFrom(m, EVAN));
+    const page = readParkedPage();
+    const pageSince = Math.min(since, page ? page.swept - DAY_MS : now - FIRST_LOOKBACK_DAYS * DAY_MS);
+    const [sent, received, owners] = await Promise.all([am.messages("sent", pageSince), am.messages("received", pageSince), loadOwners()]);
+    const allToEvan = sent.filter((m) => isFrom(m, INBOX) && isTo(m, EVAN));
+    const allFromEvan = received.filter((m) => isFrom(m, EVAN));
+    const toEvan = allToEvan.filter((m) => ts(m) >= since);
+    const fromEvan = allFromEvan.filter((m) => ts(m) >= since);
+    const threads = await fetchThreads(am, allToEvan.map((m) => m.thread_id));
+    const fullOf = (m) => threads.get(m.thread_id).messages?.find((x) => x.message_id === m.message_id);
 
     const groups = new Map();
     for (const m of toEvan) {
@@ -417,14 +635,12 @@ async function main() {
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(m);
     }
-    const threads = new Map();
     const fulls = [];
     for (const msgs of groups.values()) {
       msgs.sort((a, b) => ts(b) - ts(a));
       superseded += msgs.length - 1;
       const newest = msgs[0];
-      if (!threads.has(newest.thread_id)) threads.set(newest.thread_id, await am.thread(newest.thread_id));
-      const full = threads.get(newest.thread_id).messages?.find((x) => x.message_id === newest.message_id);
+      const full = fullOf(newest);
       if (!full) { broken.push(`message ${newest.message_id} not found in thread ${newest.thread_id}`); continue; }
       fulls.push(full);
     }
@@ -432,6 +648,9 @@ async function main() {
     const parkers = fulls.filter((m) => PARKED_RE.test(bodyOf(m)));
     const dismissed = loadDismissed();
     judged = fulls.map((m) => judge(m, fromEvan, owners, now, parkers, dismissed));
+
+    const bodies = allToEvan.map((m) => fullOf(m) ?? (broken.push(`message ${m.message_id} not found in thread ${m.thread_id}`), null)).filter(Boolean);
+    parked = { ...mergeParked(page?.rows ?? [], bodies, allFromEvan, dismissed), first: !page, since: pageSince, read: bodies.length };
 
     const ct = await am.thread(CONTROL_THREAD);
     const ctEvan = (ct.messages ?? []).filter((m) => isFrom(m, EVAN));
@@ -459,6 +678,16 @@ async function main() {
 
   if (ACT && orphans.length && !broken.length) {
     try { await fileTask(orphans, now); } catch (e) { broken.push(`act failed: ${e.message}`); }
+  }
+
+  if (parked) {
+    console.log(`PARKED PAGE${parked.first ? " (first run)" : ""}: ${parked.found} parked ask(s) in ${parked.read} messages since ${iso(parked.since).slice(0, 10)}; ${parked.rows.length} open, ${parked.removed.length} removed, ${parked.settled.length} already settled`);
+    printParked("REMOVED", parked.removed);
+    if (parked.first) printParked("already settled", parked.settled);
+    if (broken.length || DRY_RUN) console.log(`  page NOT written (${broken.length ? "broken run" : "dry run"})`);
+    else {
+      try { writeParkedPage(parked.rows, now); console.log(`  wrote ${PARKED_PAGE_PATH}`); } catch (e) { broken.push(`parked page not written: ${e.message}`); }
+    }
   }
 
   const counts = Object.keys(order).map((s) => `${judged.filter((j) => j.status === s).length} ${s}`).join(", ");
